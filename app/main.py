@@ -1,0 +1,441 @@
+"""智能表格合并 — FastAPI 后端。
+
+业务接口 /api/*  ：供前端团队对接（上传、查状态、下载）
+后管接口 /admin/* ：供内部查看任务列表、详情、统计
+"""
+
+import asyncio
+import atexit
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional
+
+from fastapi import FastAPI, File, Header, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from step1_merge_to_json import (
+    PRIMARY_KEY_CN,
+    PRIMARY_KEY_INTERNAL,
+    as_json_value,
+    build_column_map,
+    convert_rows_for_json,
+    merge_n_tables_fast,
+)
+from step2_parse_template_hierarchy import auto_map, parse_template_hierarchy
+from step3_export_xlsx import export_with_template, export_without_template
+
+from app.db import (
+    cleanup_expired,
+    create_task,
+    delete_task as db_delete_task,
+    get_stats,
+    get_task,
+    get_task_for_user,
+    init_db,
+    list_tasks,
+    update_task,
+)
+
+# ---------- App ----------
+
+app = FastAPI(title="智能表格合并", version="2.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+STATIC_DIR = Path(__file__).parent / "static"
+UPLOAD_DIR = Path(__file__).parent / "uploads"
+OUTPUT_DIR = Path(__file__).parent / "outputs"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+@app.on_event("startup")
+async def startup():
+    init_db()
+    cleanup_expired(days=7)
+
+
+# ---------- 进程退出清理 ----------
+
+def _kill_process_tree():
+    try:
+        pid = os.getpid()
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                capture_output=True,
+                creationflags=0x08000000,
+            )
+        else:
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+    except Exception:
+        pass
+
+atexit.register(_kill_process_tree)
+
+
+# =====================================================================
+#  业务接口  /api/*
+#  通过 X-User-Id 请求头识别用户，每个用户只能看到自己的任务
+# =====================================================================
+
+def _get_user_id(x_user_id: Optional[str] = Header(None)) -> str:
+    """从请求头提取用户标识，未传则返回空字符串（匿名用户）。"""
+    return (x_user_id or "").strip()
+
+
+@app.post("/api/process")
+async def api_process(
+    files: List[UploadFile] = File(..., description="N 个数据 xlsx 文件"),
+    template: Optional[UploadFile] = File(None, description="可选，模板 xlsx 文件"),
+    x_user_id: Optional[str] = Header(None, description="用户标识"),
+):
+    """一站式接口：上传数据文件（+ 可选模板）→ 返回 task_id。"""
+    user_id = _get_user_id(x_user_id)
+    if not user_id:
+        return JSONResponse({"error": "缺少用户标识，请在请求头中传入 X-User-Id"}, status_code=400)
+
+    task_id = uuid.uuid4().hex[:8]
+    task_dir = UPLOAD_DIR / task_id
+    task_dir.mkdir(parents=True, exist_ok=True)
+
+    # 保存数据文件
+    saved_data: List[Path] = []
+    file_names: List[str] = []
+    for f in files:
+        if not f.filename or f.filename.startswith("~$"):
+            continue
+        if not f.filename.lower().endswith((".xlsx", ".xls")):
+            continue
+        dest = task_dir / f.filename
+        with open(dest, "wb") as out:
+            shutil.copyfileobj(f.file, out)
+        saved_data.append(dest)
+        file_names.append(f.filename)
+
+    if not saved_data:
+        shutil.rmtree(task_dir, ignore_errors=True)
+        return JSONResponse({"error": "没有有效的 xlsx 数据文件"}, status_code=400)
+
+    # 保存模板文件（可选）
+    template_path: Optional[Path] = None
+    template_name: Optional[str] = None
+    if template and template.filename and template.filename.lower().endswith(".xlsx"):
+        template_path = task_dir / f"_template_{template.filename}"
+        with open(template_path, "wb") as out:
+            shutil.copyfileobj(template.file, out)
+        template_name = template.filename
+
+    # 创建任务记录（绑定 user_id）
+    create_task(task_id, file_names, template_name, user_id=user_id)
+
+    # 启动后台处理
+    asyncio.create_task(_run_pipeline(task_id, saved_data, template_path))
+
+    return {"task_id": task_id, "status": "pending", "message": "任务已创建，正在处理中"}
+
+
+@app.get("/api/tasks")
+async def api_user_tasks(
+    x_user_id: Optional[str] = Header(None, description="用户标识"),
+    status: Optional[str] = Query(None, description="按状态筛选"),
+    page: int = Query(1, ge=1),
+    size: int = Query(50, ge=1, le=200),
+):
+    """查询当前用户的任务列表（仅返回自己的任务）。"""
+    user_id = _get_user_id(x_user_id)
+    if not user_id:
+        return JSONResponse({"error": "缺少用户标识，请在请求头中传入 X-User-Id"}, status_code=400)
+    return list_tasks(status=status, user_id=user_id, page=page, size=size)
+
+
+@app.get("/api/task/{task_id}/status")
+async def api_task_status(
+    task_id: str,
+    x_user_id: Optional[str] = Header(None, description="用户标识"),
+):
+    """查询任务处理进度（仅限自己的任务）。"""
+    user_id = _get_user_id(x_user_id)
+    if not user_id:
+        return JSONResponse({"error": "缺少用户标识，请在请求头中传入 X-User-Id"}, status_code=400)
+
+    task = get_task_for_user(task_id, user_id)
+    if not task:
+        return JSONResponse({"error": "任务不存在"}, status_code=404)
+
+    resp = {
+        "task_id": task["task_id"],
+        "status": task["status"],
+        "progress": task["progress"],
+        "message": task["message"],
+        "created_at": task["created_at"],
+        "finished_at": task["finished_at"],
+    }
+    if task["status"] == "done":
+        resp["result"] = {
+            "customer_count": task["customer_count"],
+            "column_count": task["column_count"],
+            "has_template": task["template_file"] is not None,
+            "matched_count": task["matched_count"],
+            "total_mapping": task["total_mapping"],
+        }
+    if task["error"]:
+        resp["error"] = task["error"]
+    return resp
+
+
+@app.get("/api/task/{task_id}/download")
+async def api_task_download(
+    task_id: str,
+    x_user_id: Optional[str] = Header(None, description="用户标识"),
+):
+    """下载处理结果 xlsx 文件（仅限自己的任务）。"""
+    user_id = _get_user_id(x_user_id)
+    if not user_id:
+        return JSONResponse({"error": "缺少用户标识，请在请求头中传入 X-User-Id"}, status_code=400)
+
+    task = get_task_for_user(task_id, user_id)
+    if not task:
+        return JSONResponse({"error": "任务不存在"}, status_code=404)
+    if task["status"] != "done":
+        return JSONResponse({"error": "任务未完成"}, status_code=400)
+    if not task["output_path"] or not Path(task["output_path"]).exists():
+        return JSONResponse({"error": "输出文件不存在"}, status_code=404)
+
+    output_path = Path(task["output_path"])
+    filename = f"merged_{task_id}.xlsx"
+    return FileResponse(
+        output_path,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        filename=filename,
+    )
+
+
+# =====================================================================
+#  后管接口  /admin/*
+# =====================================================================
+
+@app.get("/admin/")
+async def admin_page():
+    """后管页面。"""
+    admin_html = STATIC_DIR / "admin.html"
+    if admin_html.exists():
+        return FileResponse(admin_html)
+    return JSONResponse({"message": "后管页面未部署"})
+
+
+@app.get("/admin/tasks")
+async def admin_list_tasks(
+    status: Optional[str] = Query(None, description="按状态筛选: pending/processing/done/failed"),
+    user_id: Optional[str] = Query(None, description="按用户筛选"),
+    page: int = Query(1, ge=1),
+    size: int = Query(50, ge=1, le=200),
+):
+    """任务列表（分页），管理员可看所有用户，可选按 user_id 筛选。"""
+    return list_tasks(status=status, user_id=user_id, page=page, size=size)
+
+
+@app.get("/admin/task/{task_id}")
+async def admin_task_detail(task_id: str):
+    """任务详情。"""
+    task = get_task(task_id)
+    if not task:
+        return JSONResponse({"error": "任务不存在"}, status_code=404)
+    return task
+
+
+@app.get("/admin/task/{task_id}/download")
+async def admin_task_download(task_id: str):
+    """管理员下载任务结果文件。"""
+    task = get_task(task_id)
+    if not task:
+        return JSONResponse({"error": "任务不存在"}, status_code=404)
+    if task["status"] != "done":
+        return JSONResponse({"error": "任务未完成"}, status_code=400)
+    if not task["output_path"] or not Path(task["output_path"]).exists():
+        return JSONResponse({"error": "输出文件不存在"}, status_code=404)
+
+    output_path = Path(task["output_path"])
+    filename = f"merged_{task_id}.xlsx"
+    return FileResponse(
+        output_path,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        filename=filename,
+    )
+
+
+@app.delete("/admin/task/{task_id}")
+async def admin_delete_task(task_id: str):
+    """删除任务及其文件。"""
+    task = get_task(task_id)
+    if not task:
+        return JSONResponse({"error": "任务不存在"}, status_code=404)
+
+    # 清理文件
+    task_upload_dir = UPLOAD_DIR / task_id
+    shutil.rmtree(task_upload_dir, ignore_errors=True)
+    if task["output_path"]:
+        Path(task["output_path"]).unlink(missing_ok=True)
+
+    db_delete_task(task_id)
+    return {"ok": True, "message": f"任务 {task_id} 已删除"}
+
+
+@app.get("/admin/stats")
+async def admin_stats():
+    """统计概览。"""
+    return get_stats()
+
+
+@app.post("/admin/cleanup")
+async def admin_cleanup(days: int = Query(7, ge=1)):
+    """清理过期任务。"""
+    count = cleanup_expired(days=days)
+    return {"ok": True, "cleaned": count, "message": f"已清理 {count} 条过期任务"}
+
+
+# =====================================================================
+#  示例前端页面
+# =====================================================================
+
+@app.get("/")
+async def index():
+    """示例前端页面。"""
+    index_html = STATIC_DIR / "index.html"
+    if index_html.exists():
+        return FileResponse(index_html)
+    return JSONResponse({"message": "服务运行中", "docs": "/docs"})
+
+
+# =====================================================================
+#  后台处理流水线
+# =====================================================================
+
+async def _run_pipeline(
+    task_id: str,
+    data_files: List[Path],
+    template_path: Optional[Path],
+):
+    """后台执行完整的 Step1 → Step2(可选) → Step3 流水线。"""
+    try:
+        update_task(task_id, status="processing", progress=0, message="开始处理...")
+
+        # Step1: 合并
+        result = await run_in_threadpool(
+            _step1_merge, task_id, data_files
+        )
+        rows, columns, source_headers = result["rows"], result["columns"], result["source_headers"]
+
+        # Step2 + Step3: 根据是否有模板选择路径
+        if template_path and template_path.exists():
+            output_path = await run_in_threadpool(
+                _step2_and_step3_with_template, task_id, rows, columns, template_path
+            )
+        else:
+            output_path = await run_in_threadpool(
+                _step3_without_template, task_id, rows, columns
+            )
+
+        update_task(
+            task_id,
+            status="done",
+            progress=100,
+            message="处理完成",
+            output_path=str(output_path),
+            finished_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        )
+
+    except Exception as e:
+        update_task(
+            task_id,
+            status="failed",
+            message=f"处理失败: {e}",
+            error=str(e),
+            finished_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        )
+    finally:
+        # 清理上传的数据文件（保留输出文件）
+        task_upload_dir = UPLOAD_DIR / task_id
+        shutil.rmtree(task_upload_dir, ignore_errors=True)
+
+
+def _step1_merge(task_id: str, data_files: List[Path]) -> Dict:
+    """Step1: 合并 N 张表。"""
+    total_steps = len(data_files) * 2
+
+    def progress_cb(current, total, msg):
+        pct = min(int(current / max(total, 1) * 40), 40)
+        update_task(task_id, progress=pct, message=f"合并中: {msg}")
+
+    rows, source_headers, table_schemas = merge_n_tables_fast(data_files, progress_cb=progress_cb)
+    columns = build_column_map(rows, source_headers, table_schemas)
+
+    update_task(
+        task_id,
+        progress=40,
+        message=f"合并完成: {len(rows)} 个客户, {len(columns)} 个字段",
+        customer_count=len(rows),
+        column_count=len(columns),
+    )
+
+    return {"rows": rows, "columns": columns, "source_headers": source_headers}
+
+
+def _step2_and_step3_with_template(
+    task_id: str,
+    rows: List[Dict],
+    columns: List[Dict],
+    template_path: Path,
+) -> Path:
+    """Step2: 解析模板 + 自动映射 → Step3: 按模板导出。"""
+    update_task(task_id, progress=45, message="解析模板表头...")
+
+    template_result = parse_template_hierarchy(template_path)
+    template_columns = template_result["columns"]
+
+    update_task(task_id, progress=55, message="自动映射字段...")
+
+    mapping = auto_map(template_columns, columns)
+    matched = sum(1 for m in mapping if m.get("matched_field"))
+
+    update_task(
+        task_id,
+        progress=70,
+        message=f"映射完成: {matched}/{len(mapping)} 列已匹配，正在生成文件...",
+        matched_count=matched,
+        total_mapping=len(mapping),
+    )
+
+    output_path = OUTPUT_DIR / f"result_{task_id}.xlsx"
+    export_with_template(template_columns, mapping, rows, output_path)
+
+    return output_path
+
+
+def _step3_without_template(
+    task_id: str,
+    rows: List[Dict],
+    columns: List[Dict],
+) -> Path:
+    """Step3: 无模板导出。"""
+    update_task(task_id, progress=70, message="正在生成文件...")
+
+    output_path = OUTPUT_DIR / f"result_{task_id}.xlsx"
+    export_without_template(columns, rows, output_path)
+
+    return output_path

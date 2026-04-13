@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>后台管理 — 智能表格合并</title>
+<style>
+  :root { --bg: #f5f7fa; --card: #fff; --border: #e2e8f0; --accent: #4f46e5; --accent-light: #eef2ff; --text: #1e293b; --muted: #64748b; --green: #22c55e; --yellow: #f59e0b; --red: #ef4444; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.6; }
+
+  .top-bar { background: var(--card); border-bottom: 1px solid var(--border); padding: 12px 24px; display: flex; align-items: center; justify-content: space-between; }
+  .top-bar h1 { font-size: 16px; }
+  .top-bar .link { font-size: 13px; color: var(--accent); text-decoration: none; }
+
+  .container { max-width: 1100px; margin: 0 auto; padding: 24px 16px; }
+
+  /* Stats Cards */
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; margin-bottom: 24px; }
+  .stat-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; text-align: center; }
+  .stat-card .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
+  .stat-card .value { font-size: 28px; font-weight: 700; margin-top: 2px; }
+  .stat-card .value.green { color: var(--green); }
+  .stat-card .value.red { color: var(--red); }
+  .stat-card .value.yellow { color: var(--yellow); }
+  .stat-card .value.blue { color: var(--accent); }
+
+  /* Toolbar */
+  .toolbar { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
+  .toolbar select, .toolbar input { padding: 6px 12px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; }
+  .btn { display: inline-flex; align-items: center; gap: 4px; padding: 6px 16px; border-radius: 6px; border: none; font-size: 13px; font-weight: 600; cursor: pointer; }
+  .btn-primary { background: var(--accent); color: #fff; }
+  .btn-primary:hover { opacity: .9; }
+  .btn-outline { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
+  .btn-outline:hover { background: var(--accent-light); }
+  .btn-danger { background: transparent; color: var(--red); border: 1px solid var(--red); }
+  .btn-danger:hover { background: #fef2f2; }
+
+  /* Table */
+  .table-wrap { background: var(--card); border-radius: 10px; border: 1px solid var(--border); overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { background: #f8fafc; padding: 10px 12px; text-align: left; font-weight: 600; white-space: nowrap; border-bottom: 2px solid var(--border); position: sticky; top: 0; }
+  td { padding: 8px 12px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  tr:hover td { background: var(--accent-light); }
+
+  .tag { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; }
+  .tag-pending { background: #fef3c7; color: #92400e; }
+  .tag-processing { background: #dbeafe; color: #1d4ed8; }
+  .tag-done { background: #dcfce7; color: #15803d; }
+  .tag-failed { background: #fee2e2; color: #991b1b; }
+
+  .pagination { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 13px; }
+  .page-info { color: var(--muted); }
+
+  .empty { text-align: center; color: var(--muted); padding: 40px; font-size: 14px; }
+
+  /* Detail Modal */
+  .modal-overlay { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.4); z-index: 100; justify-content: center; align-items: center; }
+  .modal-overlay.show { display: flex; }
+  .modal { background: var(--card); border-radius: 12px; padding: 24px; max-width: 600px; width: 90%; max-height: 80vh; overflow-y: auto; }
+  .modal h2 { font-size: 16px; margin-bottom: 16px; }
+  .modal .close { float: right; cursor: pointer; font-size: 18px; color: var(--muted); }
+  .detail-row { display: flex; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+  .detail-row .dl { width: 120px; color: var(--muted); flex-shrink: 0; }
+  .detail-row .dd { flex: 1; word-break: break-all; }
+
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .5; } }
+  .animate-pulse { animation: pulse 1.5s ease-in-out infinite; }
+</style>
+</head>
+<body>
+
+<div class="top-bar">
+  <h1>后台管理</h1>
+  <a class="link" href="/">← 返回首页</a>
+</div>
+
+<div class="container">
+  <!-- Stats -->
+  <div class="stats" id="statsCards">
+    <div class="stat-card"><div class="label">总任务</div><div class="value" id="statTotal">-</div></div>
+    <div class="stat-card"><div class="label">已完成</div><div class="value green" id="statDone">-</div></div>
+    <div class="stat-card"><div class="label">失败</div><div class="value red" id="statFailed">-</div></div>
+    <div class="stat-card"><div class="label">处理中</div><div class="value blue" id="statProcessing">-</div></div>
+    <div class="stat-card"><div class="label">等待中</div><div class="value yellow" id="statPending">-</div></div>
+    <div class="stat-card"><div class="label">成功率</div><div class="value green" id="statRate">-</div></div>
+  </div>
+
+  <!-- Toolbar -->
+  <div class="toolbar">
+    <select id="filterStatus" onchange="loadTasks()">
+      <option value="">全部状态</option>
+      <option value="pending">等待中</option>
+      <option value="processing">处理中</option>
+      <option value="done">已完成</option>
+      <option value="failed">失败</option>
+    </select>
+    <input id="filterUser" type="text" placeholder="按用户筛选" onchange="loadTasks()" style="width:140px">
+    <button class="btn btn-outline" onclick="loadTasks()">刷新</button>
+    <button class="btn btn-danger" onclick="cleanupTasks()">清理过期任务（7天）</button>
+  </div>
+
+  <!-- Task List -->
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>任务ID</th><th>用户</th><th>创建时间</th><th>完成时间</th><th>源文件</th><th>模板</th><th>状态</th><th>客户数</th><th>字段数</th><th>映射</th><th>操作</th></tr>
+      </thead>
+      <tbody id="taskBody"></tbody>
+    </table>
+  </div>
+  <div class="empty" id="emptyMsg" style="display:none">暂无任务</div>
+
+  <div class="pagination" id="paginationArea">
+    <button class="btn btn-outline" onclick="prevPage()">上一页</button>
+    <span class="page-info">第 <span id="curPage">1</span> / <span id="totalPages">1</span> 页，共 <span id="totalItems">0</span> 条</span>
+    <button class="btn btn-outline" onclick="nextPage()">下一页</button>
+  </div>
+</div>
+
+<!-- Detail Modal -->
+<div class="modal-overlay" id="modalOverlay" onclick="if(event.target===this)closeModal()">
+  <div class="modal">
+    <span class="close" onclick="closeModal()">&times;</span>
+    <h2>任务详情</h2>
+    <div id="detailContent"></div>
+  </div>
+</div>
+
+<script>
+let page = 1;
+const size = 30;
+
+async function loadStats() {
+  try {
+    const resp = await fetch('/admin/stats');
+    const s = await resp.json();
+    document.getElementById('statTotal').textContent = s.total;
+    document.getElementById('statDone').textContent = s.done;
+    document.getElementById('statFailed').textContent = s.failed;
+    document.getElementById('statProcessing').textContent = s.processing;
+    document.getElementById('statPending').textContent = s.pending;
+    document.getElementById('statRate').textContent = (s.success_rate * 100).toFixed(1) + '%';
+  } catch(e) {}
+}
+
+async function loadTasks() {
+  const status = document.getElementById('filterStatus').value;
+  const userId = (document.getElementById('filterUser').value || '').trim();
+  const params = new URLSearchParams({ page, size });
+  if (status) params.set('status', status);
+  if (userId) params.set('user_id', userId);
+
+  try {
+    const resp = await fetch('/admin/tasks?' + params);
+    const data = await resp.json();
+
+    document.getElementById('curPage').textContent = data.page;
+    document.getElementById('totalPages').textContent = data.total_pages;
+    document.getElementById('totalItems').textContent = data.total;
+
+    const tbody = document.getElementById('taskBody');
+    const empty = document.getElementById('emptyMsg');
+
+    if (!data.items.length) {
+      tbody.innerHTML = '';
+      empty.style.display = 'block';
+      return;
+    }
+    empty.style.display = 'none';
+
+    tbody.innerHTML = data.items.map(t => {
+      const statusLabel = {pending:'等待中', processing:'处理中', done:'已完成', failed:'失败'}[t.status] || t.status;
+      const files = (t.source_files || []).join(', ');
+      const tplName = t.template_file || '-';
+      const mapping = t.matched_count != null && t.total_mapping != null
+        ? `${t.matched_count}/${t.total_mapping}`
+        : '-';
+      return `<tr>
+        <td style="font-family:monospace;font-weight:600">${esc(t.task_id)}</td>
+        <td>${esc(t.user_id || '-')}</td>
+        <td>${esc(t.created_at || '-')}</td>
+        <td>${esc(t.finished_at || '-')}</td>
+        <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis" title="${esc(files)}">${esc(files)}</td>
+        <td>${esc(tplName)}</td>
+        <td><span class="tag tag-${t.status}">${statusLabel}</span>${t.status==='processing'?' <span class="animate-pulse" style="color:var(--accent)">'+t.progress+'%</span>':''}</td>
+        <td>${t.customer_count ?? '-'}</td>
+        <td>${t.column_count ?? '-'}</td>
+        <td>${mapping}</td>
+        <td>
+          <button class="btn btn-outline" onclick="viewDetail('${t.task_id}')">详情</button>
+          ${t.status==='done'?`<button class="btn btn-outline" onclick="downloadTask('${t.task_id}')">下载</button>`:''}
+          <button class="btn btn-danger" onclick="deleteTask('${t.task_id}')">删除</button>
+        </td>
+      </tr>`;
+    }).join('');
+  } catch(e) {
+    console.error(e);
+  }
+}
+
+async function viewDetail(taskId) {
+  const resp = await fetch(`/admin/task/${taskId}`);
+  const t = await resp.json();
+  if (t.error) { alert(t.error); return; }
+
+  const rows = [
+    ['任务ID', t.task_id],
+    ['用户', t.user_id || '-'],
+    ['状态', t.status],
+    ['进度', t.progress + '%'],
+    ['消息', t.message],
+    ['创建时间', t.created_at],
+    ['完成时间', t.finished_at || '-'],
+    ['源文件', (t.source_files || []).join(', ')],
+    ['模板文件', t.template_file || '无'],
+    ['客户数', t.customer_count ?? '-'],
+    ['字段数', t.column_count ?? '-'],
+    ['映射', t.matched_count != null ? `${t.matched_count}/${t.total_mapping}` : '-'],
+    ['输出路径', t.output_path || '-'],
+    ['错误', t.error || '-'],
+  ];
+
+  document.getElementById('detailContent').innerHTML = rows.map(([l, v]) =>
+    `<div class="detail-row"><div class="dl">${esc(l)}</div><div class="dd">${esc(String(v))}</div></div>`
+  ).join('');
+
+  document.getElementById('modalOverlay').classList.add('show');
+}
+
+function closeModal() {
+  document.getElementById('modalOverlay').classList.remove('show');
+}
+
+function downloadTask(taskId) {
+  window.open(`/admin/task/${taskId}/download`, '_blank');
+}
+
+async function deleteTask(taskId) {
+  if (!confirm(`确认删除任务 ${taskId}？`)) return;
+  await fetch(`/admin/task/${taskId}`, { method: 'DELETE' });
+  loadStats();
+  loadTasks();
+}
+
+async function cleanupTasks() {
+  if (!confirm('确认清理 7 天前的已完成/失败任务？')) return;
+  const resp = await fetch('/admin/cleanup', { method: 'POST' });
+  const data = await resp.json();
+  alert(data.message || '完成');
+  loadStats();
+  loadTasks();
+}
+
+function prevPage() { if (page > 1) { page--; loadTasks(); } }
+function nextPage() { page++; loadTasks(); }
+
+function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+
+// init
+loadStats();
+loadTasks();
+// auto refresh
+setInterval(() => { loadStats(); loadTasks(); }, 10000);
+</script>
+</body>
+</html>

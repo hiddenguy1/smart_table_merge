@@ -1,0 +1,849 @@
+import argparse
+import json
+import logging
+import re
+from datetime import date, datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+from openpyxl import load_workbook
+
+logger = logging.getLogger(__name__)
+
+DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+YEAR_PATTERN = re.compile(r"(20\d{2})")
+PRIMARY_KEY_CN = "客户编号"
+PRIMARY_KEY_INTERNAL = "customer_id"
+PRIMARY_KEY_ALIASES = {"客户编号", "客户号", "CustomerID", "customer_id", "客户代码"}
+INVALID_CUSTOMER_ID_TEXTS = {
+    "-",
+    "—",
+    "nan",
+    "none",
+    "null",
+    "n/a",
+    "na",
+    "#n/a",
+    "合计",
+    "总计",
+    "小计",
+    "汇总",
+    "备注",
+    "说明",
+    "注",
+    "合并",
+}
+
+
+def normalize_text(value: object) -> str:
+    if isinstance(value, datetime):
+        value = value.strftime("%Y-%m-%d")
+    elif isinstance(value, date):
+        value = value.strftime("%Y-%m-%d")
+    text = str(value or "").strip()
+    text = re.sub(r"\s+", "", text)
+    return text
+
+
+def as_json_value(value: object) -> object:
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d")
+    if isinstance(value, date):
+        return value.strftime("%Y-%m-%d")
+    return value
+
+
+def is_date_text(value: object) -> bool:
+    return bool(DATE_PATTERN.match(normalize_text(value)))
+
+
+def normalize_customer_id(value: object) -> str:
+    """将客户编号标准化为字符串，正确处理 Excel 浮点数和 pandas NaN。"""
+    if value is None:
+        return ""
+    if isinstance(value, float):
+        import math
+        if math.isnan(value) or math.isinf(value):
+            return ""
+        if value == int(value):
+            return str(int(value))
+        return str(value)
+    text = str(value).strip()
+    if re.match(r"^\d+\.0$", text):
+        text = text[:-2]
+    return text
+
+
+def is_valid_customer_id(value: object) -> bool:
+    """判断是否为有效的客户编号。"""
+    if value is None:
+        return False
+    text = normalize_customer_id(value)
+    if not text:
+        return False
+    lower = text.lower()
+    if lower in INVALID_CUSTOMER_ID_TEXTS:
+        return False
+    if len(text) < 2:
+        return False
+    # 客户编号至少应包含数字或英文字母，避免把“合计/备注”等文本行当成主键。
+    if not re.search(r"[A-Za-z0-9]", text):
+        return False
+    return True
+
+
+def to_date_text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d")
+    return normalize_text(value)
+
+
+def uniq_name(name: str, used: Dict[str, int]) -> str:
+    n = normalize_text(name) or "字段"
+    if n not in used:
+        used[n] = 1
+        return n
+    used[n] += 1
+    return f"{n}_{used[n]}"
+
+
+def extract_years_from_filename(file_name: str) -> List[str]:
+    years = YEAR_PATTERN.findall(str(file_name))
+    result: List[str] = []
+    seen = set()
+    for y in years:
+        if y not in seen:
+            seen.add(y)
+            result.append(y)
+    return result
+
+
+def collect_input_files(inputs: Sequence[str]) -> List[Path]:
+    files: List[Path] = []
+    for raw in inputs:
+        p = Path(raw)
+        if p.is_dir():
+            files.extend(sorted(p.glob("*.xlsx")))
+        elif "*" in raw or "?" in raw:
+            files.extend(sorted(Path().glob(raw)))
+        elif p.exists():
+            files.append(p)
+
+    out: List[Path] = []
+    seen = set()
+    for f in files:
+        rp = f.resolve()
+        if rp.name.startswith("~$"):
+            continue
+        if rp not in seen:
+            seen.add(rp)
+            out.append(f)
+    return out
+
+
+def detect_table_type(path_or_df) -> str:
+    """检测表类型。接受 Path 或 pandas DataFrame。"""
+    if isinstance(path_or_df, Path) or isinstance(path_or_df, str):
+        wb = load_workbook(path_or_df, data_only=True)
+        ws = wb.active
+        customer_col = _find_customer_col(ws, ws.max_row, ws.max_column)
+        for r in range(1, min(6, ws.max_row) + 1):
+            date_hits = 0
+            for c in range(1, ws.max_column + 1):
+                if c == customer_col:
+                    continue
+                if is_date_text(ws.cell(r, c).value):
+                    date_hits += 1
+            if date_hits >= 2:
+                return "multi"
+        return "simple"
+    else:
+        df = path_or_df
+        customer_col = _find_customer_col(df, len(df) - 1, len(df.columns) - 1, is_df=True)
+        for r in range(min(6, len(df))):
+            date_hits = 0
+            for c in range(len(df.columns)):
+                if c == customer_col:
+                    continue
+                if is_date_text(df.iat[r, c]):
+                    date_hits += 1
+            if date_hits >= 2:
+                return "multi"
+        return "simple"
+
+
+def _find_customer_col(ws_or_df, max_row: int, max_col: int, *, is_df: bool = False) -> int:
+    """自动检测客户编号列。返回 1-based 列号(openpyxl) 或 0-based 索引(df)。"""
+    if is_df:
+        row_start, row_end = 0, min(5, max_row + 1)
+        col_start, col_end = 0, max_col + 1
+    else:
+        row_start, row_end = 1, min(5, max_row) + 1
+        col_start, col_end = 1, max_col + 1
+    for r in range(row_start, row_end):
+        for c in range(col_start, col_end):
+            if is_df:
+                val = ws_or_df.iat[r, c]
+            else:
+                val = ws_or_df.cell(r, c).value
+            text = normalize_text(val)
+            if any(alias in text for alias in PRIMARY_KEY_ALIASES):
+                return c
+    return 0 if is_df else 1
+
+
+def _find_simple_header_row(ws_or_df, max_row: int, max_col: int, *, is_df: bool = False) -> int:
+    """检测 simple 表表头所在行。"""
+    if is_df:
+        row_start, row_end = 0, min(10, max_row + 1)
+        col_start, col_end = 0, max_col + 1
+        default_row = 0
+    else:
+        row_start, row_end = 1, min(10, max_row) + 1
+        col_start, col_end = 1, max_col + 1
+        default_row = 1
+
+    for r in range(row_start, row_end):
+        row_texts: List[str] = []
+        for c in range(col_start, col_end):
+            if is_df:
+                val = ws_or_df.iat[r, c]
+            else:
+                val = ws_or_df.cell(r, c).value
+            row_texts.append(normalize_text(val))
+        non_empty = [text for text in row_texts if text]
+        if any(any(alias in text for alias in PRIMARY_KEY_ALIASES) for text in non_empty):
+            return r
+    return default_row
+
+
+def _build_merged_anchor_map(ws, header_end_row: int) -> Dict[Tuple[int, int], Tuple[int, int]]:
+    anchor_map: Dict[Tuple[int, int], Tuple[int, int]] = {}
+    for rg in ws.merged_cells.ranges:
+        if rg.min_row > header_end_row:
+            continue
+        row_end = min(rg.max_row, header_end_row)
+        anchor = (rg.min_row, rg.min_col)
+        for r in range(rg.min_row, row_end + 1):
+            for c in range(rg.min_col, rg.max_col + 1):
+                anchor_map[(r, c)] = anchor
+    return anchor_map
+
+
+def _get_effective_cell_text(ws, row: int, col: int, anchor_map: Dict[Tuple[int, int], Tuple[int, int]]) -> str:
+    anchor = anchor_map.get((row, col))
+    if anchor:
+        return normalize_text(ws.cell(anchor[0], anchor[1]).value)
+    return normalize_text(ws.cell(row, col).value)
+
+
+def _row_has_horizontal_merge(ws, row: int, customer_col: int) -> bool:
+    for rg in ws.merged_cells.ranges:
+        if rg.min_row <= row <= rg.max_row and rg.max_col > rg.min_col:
+            if not (rg.min_col == customer_col and rg.max_col == customer_col):
+                return True
+    return False
+
+
+def _find_header_start_row_ws(ws, header_bottom_row: int, customer_col: int, max_scan_back: int = 6) -> int:
+    """向上探测多行表头的起始行。"""
+    start_row = header_bottom_row
+    lower_bound = max(1, header_bottom_row - max_scan_back)
+    for r in range(header_bottom_row - 1, lower_bound - 1, -1):
+        non_empty = sum(
+            1
+            for c in range(1, ws.max_column + 1)
+            if c != customer_col and normalize_text(ws.cell(r, c).value)
+        )
+        if non_empty == 0:
+            break
+        if non_empty == 1 and not _row_has_horizontal_merge(ws, r, customer_col):
+            break
+        start_row = r
+    return start_row
+
+
+def _collect_header_path_ws(
+    ws,
+    col: int,
+    start_row: int,
+    end_row: int,
+    anchor_map: Dict[Tuple[int, int], Tuple[int, int]],
+) -> List[str]:
+    path: List[str] = []
+    for r in range(start_row, end_row + 1):
+        value = _get_effective_cell_text(ws, r, col, anchor_map)
+        if value and (not path or path[-1] != value):
+            path.append(value)
+    return path
+
+
+def _normalize_multi_header_path(raw_path: List[str], date_text: str, metric_text: str) -> List[str]:
+    parent_segments = [seg for seg in raw_path if seg and seg != date_text and seg != metric_text]
+    path = parent_segments[:]
+    if date_text:
+        path.append(date_text)
+    if metric_text:
+        path.append(metric_text)
+    return path or [date_text, metric_text]
+
+
+def _normalize_base_header_path(raw_path: List[str], leaf_name: str) -> List[str]:
+    path = [seg for seg in raw_path if seg]
+    if not path:
+        return ["基础信息", leaf_name]
+    path[-1] = leaf_name
+    if len(path) == 1:
+        return ["基础信息", path[0]]
+    return path
+
+
+def _resolve_schema_header_path(header_path: List[str], new_field: str, kind: str) -> List[str]:
+    if header_path:
+        if kind == "date_metric":
+            return list(header_path)
+        new_path = list(header_path)
+        new_path[-1] = new_field
+        return new_path
+    return split_field_to_path(new_field)
+
+
+def parse_multi_table(path: Path) -> Tuple[Dict[str, Dict[str, object]], List[str], Dict[str, object]]:
+    wb = load_workbook(path, data_only=True)
+    ws = wb.active
+
+    customer_col = _find_customer_col(ws, ws.max_row, ws.max_column)
+
+    date_row = None
+    for r in range(1, min(6, ws.max_row) + 1):
+        hits = 0
+        for c in range(1, ws.max_column + 1):
+            if c == customer_col:
+                continue
+            if is_date_text(ws.cell(r, c).value):
+                hits += 1
+        if hits >= 2:
+            date_row = r
+            break
+    if date_row is None:
+        date_row = 2
+    metric_row = min(date_row + 1, ws.max_row)
+    data_start_row = metric_row + 1
+    header_start_row = _find_header_start_row_ws(ws, date_row, customer_col)
+    anchor_map = _build_merged_anchor_map(ws, metric_row)
+
+    header_used: Dict[str, int] = {}
+    col_to_header: Dict[int, str] = {}
+    raw_header_path_by_col: Dict[int, List[str]] = {}
+    for c in range(1, ws.max_column + 1):
+        if c == customer_col:
+            continue
+        date_text = to_date_text(ws.cell(date_row, c).value)
+        metric_text = normalize_text(ws.cell(metric_row, c).value)
+        if not date_text:
+            continue
+        if not metric_text:
+            metric_text = "指标"
+        raw_header_path = _collect_header_path_ws(ws, c, header_start_row, metric_row, anchor_map)
+        raw_header_path = _normalize_multi_header_path(raw_header_path, date_text, metric_text)
+        h = uniq_name(f"{date_text}__{metric_text}", header_used)
+        col_to_header[c] = h
+        raw_header_path_by_col[c] = raw_header_path
+
+    merged: Dict[str, Dict[str, object]] = {}
+    dup_warned: set = set()
+    for r in range(data_start_row, ws.max_row + 1):
+        cid_raw = ws.cell(r, customer_col).value
+        if not is_valid_customer_id(cid_raw):
+            continue
+        cid = normalize_customer_id(cid_raw)
+        if cid in merged and cid not in dup_warned:
+            logger.warning("客户编号 '%s' 在表中重复出现(行 %d)，数据将被合并/覆盖", cid, r)
+            dup_warned.add(cid)
+        row = merged.setdefault(cid, {PRIMARY_KEY_INTERNAL: cid})
+        for c, h in col_to_header.items():
+            row[h] = ws.cell(r, c).value
+
+    schema_columns = []
+    for c, h in col_to_header.items():
+        schema_columns.append(
+            {
+                "col_index": c,
+                "field": h,
+                "header_path": raw_header_path_by_col.get(c, []),
+                "kind": "date_metric",
+            }
+        )
+    table_schema = {
+        "table_type": "multi",
+        "sheet_name": ws.title,
+        "date_row": date_row,
+        "metric_row": metric_row,
+        "header_start_row": header_start_row,
+        "data_start_row": data_start_row,
+        "customer_col": customer_col,
+        "columns": schema_columns,
+    }
+    return merged, list(col_to_header.values()), table_schema
+
+
+def parse_simple_table(path: Path) -> Tuple[Dict[str, Dict[str, object]], List[str], Dict[str, object]]:
+    wb = load_workbook(path, data_only=True)
+    ws = wb.active
+
+    header_row = _find_simple_header_row(ws, ws.max_row, ws.max_column)
+    header_start_row = _find_header_start_row_ws(ws, header_row, _find_customer_col(ws, ws.max_row, ws.max_column))
+    headers = [normalize_text(ws.cell(header_row, c).value) for c in range(1, ws.max_column + 1)]
+    customer_col = _find_customer_col(ws, ws.max_row, ws.max_column)
+    anchor_map = _build_merged_anchor_map(ws, header_row)
+
+    header_used: Dict[str, int] = {}
+    col_to_header: Dict[int, str] = {}
+    raw_header_path_by_col: Dict[int, List[str]] = {}
+    for c in range(1, ws.max_column + 1):
+        if c == customer_col:
+            continue
+        raw_header_path = _collect_header_path_ws(ws, c, header_start_row, header_row, anchor_map)
+        base = raw_header_path[-1] if raw_header_path else (headers[c - 1] if headers[c - 1] else f"col_{c}")
+        col_to_header[c] = uniq_name(base, header_used)
+        raw_header_path_by_col[c] = _normalize_base_header_path(raw_header_path, col_to_header[c])
+
+    merged: Dict[str, Dict[str, object]] = {}
+    dup_warned: set = set()
+    for r in range(header_row + 1, ws.max_row + 1):
+        cid_raw = ws.cell(r, customer_col).value
+        if not is_valid_customer_id(cid_raw):
+            continue
+        cid = normalize_customer_id(cid_raw)
+        if cid in merged and cid not in dup_warned:
+            logger.warning("客户编号 '%s' 在表中重复出现(行 %d)，数据将被合并/覆盖", cid, r)
+            dup_warned.add(cid)
+        row = merged.setdefault(cid, {PRIMARY_KEY_INTERNAL: cid})
+        for c, h in col_to_header.items():
+            row[h] = ws.cell(r, c).value
+
+    schema_columns = []
+    for c, h in col_to_header.items():
+        schema_columns.append(
+            {
+                "col_index": c,
+                "field": h,
+                "header_path": raw_header_path_by_col.get(c, ["基础信息", h]),
+                "kind": "base",
+            }
+        )
+    table_schema = {
+        "table_type": "simple",
+        "sheet_name": ws.title,
+        "header_start_row": header_start_row,
+        "header_row": header_row,
+        "customer_col": customer_col,
+        "data_start_row": header_row + 1,
+        "columns": schema_columns,
+    }
+    return merged, list(col_to_header.values()), table_schema
+
+
+def split_field_to_path(field: str) -> List[str]:
+    parts = [normalize_text(p) for p in str(field).split("__")]
+    parts = [p for p in parts if p]
+    if not parts:
+        return ["基础信息", "字段"]
+    if is_date_text(parts[0]):
+        return parts
+    if len(parts) == 1:
+        return ["基础信息", parts[0]]
+    return ["基础信息"] + parts
+
+
+def merge_n_tables(files: List[Path]) -> Tuple[List[Dict[str, object]], Dict[str, List[str]], List[Dict[str, object]]]:
+    all_rows: Dict[str, Dict[str, object]] = {}
+    source_headers: Dict[str, List[str]] = {}
+    table_schemas: List[Dict[str, object]] = []
+
+    parsed_parts: List[Tuple[Path, Dict[str, Dict[str, object]], List[str], str, Dict[str, object]]] = []
+    header_occurrences: Dict[str, int] = {}
+
+    for file in files:
+        t = detect_table_type(file)
+        if t == "multi":
+            part_rows, part_headers, schema = parse_multi_table(file)
+        else:
+            part_rows, part_headers, schema = parse_simple_table(file)
+
+        years = extract_years_from_filename(file.name)
+        file_year = years[0] if years else ""
+        parsed_parts.append((file, part_rows, part_headers, file_year, schema))
+        for h in part_headers:
+            header_occurrences[h] = header_occurrences.get(h, 0) + 1
+
+    global_used: Dict[str, int] = {}
+    for file, part_rows, part_headers, file_year, schema in parsed_parts:
+        rename: Dict[str, str] = {}
+        for h in part_headers:
+            if header_occurrences.get(h, 0) > 1 and file_year and "__" not in h:
+                base = f"{h}_{file_year}"
+            else:
+                base = h
+            rename[h] = uniq_name(base, global_used)
+        source_headers[file.name] = [rename[h] for h in part_headers]
+
+        schema_columns = []
+        for col in schema["columns"]:
+            old_field = col["field"]
+            new_field = rename.get(old_field, old_field)
+            schema_columns.append(
+                {
+                    "col_index": col["col_index"],
+                    "field": new_field,
+                    "header_path": _resolve_schema_header_path(col.get("header_path", []), new_field, col.get("kind", "base")),
+                    "kind": col.get("kind", "base"),
+                }
+            )
+        table_schemas.append(
+            {
+                "file": str(file),
+                "file_name": file.name,
+                "table_type": schema["table_type"],
+                "sheet_name": schema["sheet_name"],
+                "data_start_row": schema["data_start_row"],
+                "columns": schema_columns,
+            }
+        )
+
+        for cid, row in part_rows.items():
+            out = all_rows.setdefault(cid, {PRIMARY_KEY_INTERNAL: cid})
+            for old_h, new_h in rename.items():
+                if old_h in row:
+                    out[new_h] = row[old_h]
+
+    rows = [all_rows[k] for k in sorted(all_rows.keys())]
+    return rows, source_headers, table_schemas
+
+
+def build_column_map(
+    rows: List[Dict[str, object]],
+    source_headers: Dict[str, List[str]],
+    table_schemas: Optional[List[Dict[str, object]]] = None,
+) -> List[Dict[str, object]]:
+    merged_headers = sorted({h for row in rows for h in row.keys() if h != PRIMARY_KEY_INTERNAL})
+    header_sources: Dict[str, List[str]] = {}
+    for file_name, headers in source_headers.items():
+        for h in headers:
+            header_sources.setdefault(h, []).append(file_name)
+    header_paths: Dict[str, List[str]] = {}
+    header_kinds: Dict[str, str] = {}
+    for schema in table_schemas or []:
+        for col in schema.get("columns", []):
+            field = col.get("field")
+            if not field:
+                continue
+            header_paths[field] = col.get("header_path", [])
+            header_kinds[field] = col.get("kind", "base")
+
+    column_map = []
+    for h in merged_headers:
+        path = header_paths.get(h) or split_field_to_path(h)
+        kind = header_kinds.get(h) or ("date_metric" if path and is_date_text(path[-2] if len(path) >= 2 else path[0]) else "base")
+        column_map.append(
+            {
+                "field": h,
+                "header_path": path,
+                "kind": kind,
+                "source_files": header_sources.get(h, []),
+            }
+        )
+    return column_map
+
+
+def convert_rows_for_json(rows: List[Dict[str, object]]) -> List[Dict[str, object]]:
+    out_rows: List[Dict[str, object]] = []
+    for row in rows:
+        new_row: Dict[str, object] = {}
+        for k, v in row.items():
+            if k == PRIMARY_KEY_INTERNAL:
+                new_row[PRIMARY_KEY_CN] = as_json_value(v)
+            else:
+                new_row[k] = as_json_value(v)
+        out_rows.append(new_row)
+    return out_rows
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="第1步：N张Excel按层级合并为JSON")
+    parser.add_argument("--inputs", nargs="+", required=True, help="输入xlsx，可传目录/通配符/文件")
+    parser.add_argument("--output-json", required=True, help="输出json路径")
+    args = parser.parse_args()
+
+    files = collect_input_files(args.inputs)
+    if not files:
+        raise FileNotFoundError("没有找到可用的输入xlsx文件")
+
+    rows, source_headers, table_schemas = merge_n_tables(files)
+    column_map = build_column_map(rows, source_headers, table_schemas)
+    merged_headers = [item["field"] for item in column_map]
+    payload = {
+        "datasetMeta": {
+            "primary_key": PRIMARY_KEY_CN,
+            "input_files": [str(f) for f in files],
+            "source_file_count": len(files),
+            "customer_count": len(rows),
+            "column_count": len(column_map),
+        },
+        "tableSchema": table_schemas,
+        "columnMap": column_map,
+        # 兼容 merged_headers.json 的扁平字段样式
+        "merged_headers": merged_headers,
+        "rows": convert_rows_for_json(rows),
+    }
+    compact_payload = {
+        "input_files": [str(f) for f in files],
+        "source_headers": source_headers,
+        "merged_header_count": len(merged_headers),
+        "merged_headers": merged_headers,
+    }
+
+    output_path = Path(args.output_json)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    compact_path = output_path.with_name(f"{output_path.stem}_headers.json")
+    compact_path.write_text(json.dumps(compact_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    print("Step1 completed:")
+    print(f" - output_json: {output_path}")
+    print(f" - compact_headers_json: {compact_path}")
+    print(f" - source_file_count: {len(files)}")
+    print(f" - customer_count: {len(rows)}")
+    print(f" - column_count: {len(column_map)}")
+
+
+def merge_n_tables_fast(
+    files: List[Path],
+    progress_cb=None,
+) -> Tuple[List[Dict[str, object]], Dict[str, List[str]], List[Dict[str, object]]]:
+    """pandas + calamine 加速版合并。progress_cb(current, total, message) 可选。"""
+    import pandas as pd
+
+    total = len(files)
+    all_rows: Dict[str, Dict[str, object]] = {}
+    source_headers: Dict[str, List[str]] = {}
+    table_schemas: List[Dict[str, object]] = []
+
+    parsed_parts: List[Tuple[Path, Dict[str, Dict[str, object]], List[str], str, Dict[str, object]]] = []
+    header_occurrences: Dict[str, int] = {}
+
+    for idx, file in enumerate(files):
+        if progress_cb:
+            progress_cb(idx, total * 2, f"解析 {file.name}")
+
+        try:
+            df = pd.read_excel(file, engine="calamine", header=None)
+        except Exception:
+            df = pd.read_excel(file, engine="openpyxl", header=None)
+        ws = load_workbook(file, data_only=True).active
+
+        t = detect_table_type(df)
+
+        if t == "multi":
+            part_rows, part_headers, schema = _parse_multi_from_df(df, ws=ws)
+        else:
+            part_rows, part_headers, schema = _parse_simple_from_df(df, ws=ws)
+
+        years = extract_years_from_filename(file.name)
+        file_year = years[0] if years else ""
+        parsed_parts.append((file, part_rows, part_headers, file_year, schema))
+        for h in part_headers:
+            header_occurrences[h] = header_occurrences.get(h, 0) + 1
+
+    # 全局去重 + 合并（同 merge_n_tables 逻辑）
+    global_used: Dict[str, int] = {}
+    for file, part_rows, part_headers, file_year, schema in parsed_parts:
+        rename: Dict[str, str] = {}
+        for h in part_headers:
+            if header_occurrences.get(h, 0) > 1 and file_year and "__" not in h:
+                base = f"{h}_{file_year}"
+            else:
+                base = h
+            rename[h] = uniq_name(base, global_used)
+        source_headers[file.name] = [rename[h] for h in part_headers]
+
+        schema_columns = []
+        for col in schema["columns"]:
+            old_field = col["field"]
+            new_field = rename.get(old_field, old_field)
+            schema_columns.append(
+                {
+                    "col_index": col["col_index"],
+                    "field": new_field,
+                    "header_path": _resolve_schema_header_path(col.get("header_path", []), new_field, col.get("kind", "base")),
+                    "kind": col.get("kind", "base"),
+                }
+            )
+        table_schemas.append(
+            {
+                "file": str(file),
+                "file_name": file.name,
+                "table_type": schema["table_type"],
+                "sheet_name": schema["sheet_name"],
+                "data_start_row": schema["data_start_row"],
+                "columns": schema_columns,
+            }
+        )
+
+        for cid, row in part_rows.items():
+            out = all_rows.setdefault(cid, {PRIMARY_KEY_INTERNAL: cid})
+            for old_h, new_h in rename.items():
+                if old_h in row:
+                    out[new_h] = row[old_h]
+
+    if progress_cb:
+        progress_cb(total, total * 2, "合并完成")
+
+    rows = [all_rows[k] for k in sorted(all_rows.keys())]
+    return rows, source_headers, table_schemas
+
+
+def _parse_multi_from_df(
+    df,
+    ws=None,
+) -> Tuple[Dict[str, Dict[str, object]], List[str], Dict[str, object]]:
+    """从 pandas DataFrame 解析 multi 类型表。"""
+    import pandas as pd
+
+    customer_col = _find_customer_col(df, len(df) - 1, len(df.columns) - 1, is_df=True)
+
+    date_row = None
+    for r in range(min(6, len(df))):
+        hits = 0
+        for c in range(len(df.columns)):
+            if c == customer_col:
+                continue
+            if is_date_text(df.iat[r, c]):
+                hits += 1
+        if hits >= 2:
+            date_row = r
+            break
+    if date_row is None:
+        date_row = 1
+    metric_row = min(date_row + 1, len(df) - 1)
+    data_start = metric_row + 1
+    header_start_row = 1
+    anchor_map: Dict[Tuple[int, int], Tuple[int, int]] = {}
+    if ws is not None:
+        header_start_row = _find_header_start_row_ws(ws, date_row + 1, customer_col + 1)
+        anchor_map = _build_merged_anchor_map(ws, metric_row + 1)
+
+    header_used: Dict[str, int] = {}
+    col_to_header: Dict[int, str] = {}
+    raw_header_path_by_col: Dict[int, List[str]] = {}
+
+    for c in range(len(df.columns)):
+        if c == customer_col:
+            continue
+        date_text = to_date_text(df.iat[date_row, c])
+        metric_text = normalize_text(df.iat[metric_row, c])
+        if not date_text:
+            continue
+        if not metric_text:
+            metric_text = "指标"
+        raw_header_path = [date_text, metric_text]
+        if ws is not None:
+            raw_header_path = _collect_header_path_ws(ws, c + 1, header_start_row, metric_row + 1, anchor_map)
+            raw_header_path = _normalize_multi_header_path(raw_header_path, date_text, metric_text)
+        h = uniq_name(f"{date_text}__{metric_text}", header_used)
+        col_to_header[c] = h
+        raw_header_path_by_col[c] = raw_header_path
+
+    merged: Dict[str, Dict[str, object]] = {}
+    dup_warned: set = set()
+    for r in range(data_start, len(df)):
+        cid_raw = df.iat[r, customer_col]
+        if not is_valid_customer_id(cid_raw):
+            continue
+        cid = normalize_customer_id(cid_raw)
+        if cid in merged and cid not in dup_warned:
+            logger.warning("客户编号 '%s' 在表中重复出现(行 %d)，数据将被合并/覆盖", cid, r + 1)
+            dup_warned.add(cid)
+        row = merged.setdefault(cid, {PRIMARY_KEY_INTERNAL: cid})
+        for c, h in col_to_header.items():
+            val = df.iat[r, c]
+            if pd.isna(val):
+                val = None
+            row[h] = val
+
+    schema_columns = []
+    for c, h in col_to_header.items():
+        schema_columns.append(
+            {"col_index": c + 1, "field": h, "header_path": raw_header_path_by_col.get(c, []), "kind": "date_metric"}
+        )
+    return merged, list(col_to_header.values()), {
+        "table_type": "multi", "sheet_name": "Sheet1",
+        "date_row": date_row + 1, "metric_row": metric_row + 1, "data_start_row": data_start + 1,
+        "header_start_row": header_start_row,
+        "customer_col": customer_col + 1,
+        "columns": schema_columns,
+    }
+
+
+def _parse_simple_from_df(
+    df,
+    ws=None,
+) -> Tuple[Dict[str, Dict[str, object]], List[str], Dict[str, object]]:
+    """从 pandas DataFrame 解析 simple 类型表。"""
+    import pandas as pd
+    header_row = _find_simple_header_row(df, len(df) - 1, len(df.columns) - 1, is_df=True)
+    headers = [normalize_text(df.iat[header_row, c]) for c in range(len(df.columns))]
+    customer_col = _find_customer_col(df, len(df) - 1, len(df.columns) - 1, is_df=True)
+    header_start_row = header_row + 1
+    anchor_map: Dict[Tuple[int, int], Tuple[int, int]] = {}
+    if ws is not None:
+        header_start_row = _find_header_start_row_ws(ws, header_row + 1, customer_col + 1)
+        anchor_map = _build_merged_anchor_map(ws, header_row + 1)
+
+    header_used: Dict[str, int] = {}
+    col_to_header: Dict[int, str] = {}
+    raw_header_path_by_col: Dict[int, List[str]] = {}
+    for c in range(len(headers)):
+        if c == customer_col:
+            continue
+        raw_header_path = []
+        if ws is not None:
+            raw_header_path = _collect_header_path_ws(ws, c + 1, header_start_row, header_row + 1, anchor_map)
+        base = raw_header_path[-1] if raw_header_path else (headers[c] if headers[c] else f"col_{c}")
+        col_to_header[c] = uniq_name(base, header_used)
+        raw_header_path_by_col[c] = _normalize_base_header_path(raw_header_path, col_to_header[c])
+
+    merged: Dict[str, Dict[str, object]] = {}
+    dup_warned: set = set()
+    for r in range(header_row + 1, len(df)):
+        cid_raw = df.iat[r, customer_col]
+        if not is_valid_customer_id(cid_raw):
+            continue
+        cid = normalize_customer_id(cid_raw)
+        if cid in merged and cid not in dup_warned:
+            logger.warning("客户编号 '%s' 在表中重复出现(行 %d)，数据将被合并/覆盖", cid, r + 1)
+            dup_warned.add(cid)
+        row = merged.setdefault(cid, {PRIMARY_KEY_INTERNAL: cid})
+        for c, h in col_to_header.items():
+            val = df.iat[r, c]
+            if pd.isna(val):
+                val = None
+            row[h] = val
+
+    schema_columns = []
+    for c, h in col_to_header.items():
+        schema_columns.append(
+            {"col_index": c + 1, "field": h, "header_path": raw_header_path_by_col.get(c, ["基础信息", h]), "kind": "base"}
+        )
+    return merged, list(col_to_header.values()), {
+        "table_type": "simple", "sheet_name": "Sheet1",
+        "header_start_row": header_start_row,
+        "header_row": header_row + 1, "customer_col": customer_col + 1, "data_start_row": header_row + 2,
+        "columns": schema_columns,
+    }
+
+
+if __name__ == "__main__":
+    main()

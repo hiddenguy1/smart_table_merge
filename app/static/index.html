@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>智能表格合并 — 示例前端</title>
+<style>
+  :root { --bg: #f5f7fa; --card: #fff; --border: #e2e8f0; --accent: #4f46e5; --accent-light: #eef2ff; --text: #1e293b; --muted: #64748b; --green: #22c55e; --red: #ef4444; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.6; }
+  .container { max-width: 720px; margin: 0 auto; padding: 40px 16px; }
+  h1 { font-size: 22px; margin-bottom: 4px; }
+  .subtitle { color: var(--muted); font-size: 14px; margin-bottom: 32px; }
+
+  .step { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 24px; margin-bottom: 20px; }
+  .step-header { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; }
+  .step-num { width: 28px; height: 28px; border-radius: 50%; background: var(--accent); color: #fff; font-size: 13px; font-weight: 700; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .step-num.done { background: var(--green); }
+  .step-title { font-size: 15px; font-weight: 600; }
+
+  .upload-zone { border: 2px dashed var(--border); border-radius: 10px; padding: 32px 16px; text-align: center; cursor: pointer; transition: border-color .2s, background .2s; }
+  .upload-zone:hover, .upload-zone.dragover { border-color: var(--accent); background: var(--accent-light); }
+  .upload-zone p { color: var(--muted); font-size: 13px; margin-top: 4px; }
+  .upload-zone .icon { font-size: 32px; }
+
+  .file-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+  .file-tag { display: inline-flex; align-items: center; gap: 4px; background: #f1f5f9; border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; font-size: 12px; }
+  .file-tag .x { cursor: pointer; color: var(--red); font-weight: 700; margin-left: 2px; }
+
+  .template-row { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+  .template-row label { font-size: 13px; color: var(--muted); white-space: nowrap; }
+  .template-name { font-size: 13px; font-weight: 600; color: var(--accent); }
+
+  .btn { display: inline-flex; align-items: center; gap: 6px; padding: 10px 28px; border-radius: 8px; border: none; font-size: 14px; font-weight: 600; cursor: pointer; transition: opacity .2s; }
+  .btn-primary { background: var(--accent); color: #fff; }
+  .btn-primary:hover { opacity: .9; }
+  .btn-primary:disabled { opacity: .4; cursor: not-allowed; }
+  .btn-outline { background: transparent; color: var(--accent); border: 1px solid var(--accent); padding: 6px 16px; font-size: 13px; }
+  .btn-outline:hover { background: var(--accent-light); }
+
+  .progress-area { margin-top: 16px; display: none; }
+  .progress-area.show { display: block; }
+  .progress-bar-bg { width: 100%; height: 8px; background: var(--border); border-radius: 4px; overflow: hidden; }
+  .progress-bar { height: 100%; background: var(--accent); border-radius: 4px; transition: width .3s; width: 0%; }
+  .progress-bar.done { background: var(--green); }
+  .progress-bar.fail { background: var(--red); }
+  .progress-text { font-size: 13px; color: var(--muted); margin-top: 6px; }
+
+  .result-area { display: none; margin-top: 16px; }
+  .result-area.show { display: block; }
+  .result-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 16px; }
+  .result-card { background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; padding: 12px; text-align: center; }
+  .result-card .label { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+  .result-card .value { font-size: 20px; font-weight: 700; margin-top: 2px; }
+
+  .error-box { background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; padding: 12px 16px; color: #991b1b; font-size: 13px; margin-top: 12px; display: none; }
+  .error-box.show { display: block; }
+
+  .code-hint { background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-top: 20px; font-size: 12px; color: var(--muted); }
+  .code-hint code { background: #e2e8f0; padding: 1px 6px; border-radius: 3px; font-family: "SF Mono", Consolas, monospace; font-size: 11px; }
+  .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid #fff; border-top-color: transparent; border-radius: 50%; animation: spin .6s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>智能表格合并</h1>
+  <p class="subtitle">上传数据文件和模板，系统自动合并并按模板格式输出</p>
+
+  <!-- 用户标识 -->
+  <div class="step" style="padding:16px 24px;margin-bottom:12px;display:flex;align-items:center;gap:12px">
+    <label style="font-size:13px;font-weight:600;white-space:nowrap">用户标识：</label>
+    <input type="text" id="userIdInput" placeholder="输入你的工号或姓名" value="" style="flex:1;padding:6px 12px;border:1px solid var(--border);border-radius:6px;font-size:13px">
+    <span style="font-size:11px;color:var(--muted)">通过 X-User-Id 请求头传递，用于区分不同用户的任务</span>
+  </div>
+
+  <!-- Step 1: 上传文件 -->
+  <div class="step">
+    <div class="step-header">
+      <div class="step-num" id="stepNum1">1</div>
+      <div class="step-title">上传数据文件</div>
+    </div>
+    <div class="upload-zone" id="dataZone">
+      <div class="icon">📂</div>
+      <strong>拖拽或点击选择 xlsx 文件</strong>
+      <p>支持同时上传多个 Excel 数据文件</p>
+      <input type="file" id="dataInput" multiple accept=".xlsx,.xls" style="display:none">
+    </div>
+    <div class="file-tags" id="dataTags"></div>
+
+    <div class="template-row">
+      <label>模板文件（可选）：</label>
+      <button class="btn-outline btn" onclick="document.getElementById('tplInput').click()">选择模板</button>
+      <span class="template-name" id="tplName">未选择</span>
+      <input type="file" id="tplInput" accept=".xlsx,.xls" style="display:none">
+    </div>
+  </div>
+
+  <!-- Step 2: 处理 -->
+  <div class="step">
+    <div class="step-header">
+      <div class="step-num" id="stepNum2">2</div>
+      <div class="step-title">开始处理</div>
+    </div>
+    <button class="btn btn-primary" id="processBtn" disabled onclick="startProcess()">开始合并</button>
+
+    <div class="progress-area" id="progressArea">
+      <div class="progress-bar-bg"><div class="progress-bar" id="progressBar"></div></div>
+      <div class="progress-text" id="progressText">准备中...</div>
+    </div>
+
+    <div class="error-box" id="errorBox"></div>
+  </div>
+
+  <!-- Step 3: 下载 -->
+  <div class="step">
+    <div class="step-header">
+      <div class="step-num" id="stepNum3">3</div>
+      <div class="step-title">下载结果</div>
+    </div>
+    <div class="result-area" id="resultArea">
+      <div class="result-cards" id="resultCards"></div>
+      <button class="btn btn-primary" onclick="downloadResult()">下载 Excel 文件</button>
+    </div>
+    <p id="resultPlaceholder" style="color:var(--muted);font-size:13px">等待处理完成...</p>
+  </div>
+
+  <div class="code-hint">
+    <strong>开发提示：</strong>此页面仅为接口调用示例。完整 API 文档见 <code>API_DOC.md</code>，
+    Swagger 文档访问 <code>/docs</code>。<br>
+    核心接口：<code>POST /api/process</code> → <code>GET /api/task/{id}/status</code> → <code>GET /api/task/{id}/download</code>
+  </div>
+</div>
+
+<script>
+let dataFiles = [];
+let templateFile = null;
+let taskId = null;
+let pollTimer = null;
+
+function getUserId() {
+  return (document.getElementById('userIdInput').value || '').trim();
+}
+function getHeaders() {
+  const uid = getUserId();
+  return uid ? { 'X-User-Id': uid } : {};
+}
+
+const dataZone = document.getElementById('dataZone');
+const dataInput = document.getElementById('dataInput');
+const tplInput = document.getElementById('tplInput');
+
+// --- 数据文件上传 ---
+dataZone.addEventListener('click', () => dataInput.click());
+dataZone.addEventListener('dragover', e => { e.preventDefault(); dataZone.classList.add('dragover'); });
+dataZone.addEventListener('dragleave', () => dataZone.classList.remove('dragover'));
+dataZone.addEventListener('drop', e => { e.preventDefault(); dataZone.classList.remove('dragover'); addDataFiles(e.dataTransfer.files); });
+dataInput.addEventListener('change', () => { addDataFiles(dataInput.files); dataInput.value = ''; });
+
+function addDataFiles(fileList) {
+  for (const f of fileList) {
+    const lower = f.name.toLowerCase();
+    if (!(lower.endsWith('.xlsx') || lower.endsWith('.xls'))) continue;
+    if (f.name.startsWith('~$')) continue;
+    if (!dataFiles.find(d => d.name === f.name)) dataFiles.push(f);
+  }
+  renderDataTags();
+}
+
+function removeDataFile(name) {
+  dataFiles = dataFiles.filter(f => f.name !== name);
+  renderDataTags();
+}
+
+function renderDataTags() {
+  const el = document.getElementById('dataTags');
+  el.innerHTML = dataFiles.map(f =>
+    `<span class="file-tag">${esc(f.name)}<span class="x" onclick="removeDataFile('${esc(f.name)}')">&times;</span></span>`
+  ).join('');
+  document.getElementById('processBtn').disabled = dataFiles.length === 0;
+}
+
+// --- 模板文件 ---
+tplInput.addEventListener('change', () => {
+  if (tplInput.files.length) {
+    templateFile = tplInput.files[0];
+    document.getElementById('tplName').textContent = templateFile.name;
+  }
+  tplInput.value = '';
+});
+
+// --- 开始处理 ---
+async function startProcess() {
+  const btn = document.getElementById('processBtn');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> 上传中...';
+  hideError();
+
+  if (!getUserId()) { showError('请先输入用户标识（工号或姓名）'); btn.disabled = false; btn.textContent = '开始合并'; return; }
+
+  const form = new FormData();
+  for (const f of dataFiles) form.append('files', f);
+  if (templateFile) form.append('template', templateFile);
+
+  try {
+    const resp = await fetch('/api/process', { method: 'POST', body: form, headers: getHeaders() });
+    const data = await resp.json();
+    if (data.error) { showError(data.error); return; }
+
+    taskId = data.task_id;
+    showProgress();
+    pollStatus();
+  } catch (e) {
+    showError('请求失败: ' + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '开始合并';
+  }
+}
+
+// --- 轮询状态 ---
+function pollStatus() {
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(async () => {
+    try {
+      const resp = await fetch(`/api/task/${taskId}/status`, { headers: getHeaders() });
+      const data = await resp.json();
+
+      updateProgress(data.progress, data.message);
+
+      if (data.status === 'done') {
+        clearInterval(pollTimer);
+        pollTimer = null;
+        onDone(data);
+      } else if (data.status === 'failed') {
+        clearInterval(pollTimer);
+        pollTimer = null;
+        onFail(data.error || data.message);
+      }
+    } catch (e) {
+      // 网络错误时继续重试
+    }
+  }, 800);
+}
+
+function onDone(data) {
+  const bar = document.getElementById('progressBar');
+  bar.style.width = '100%';
+  bar.classList.add('done');
+  document.getElementById('progressText').textContent = '处理完成';
+  document.getElementById('stepNum2').classList.add('done');
+  document.getElementById('stepNum2').textContent = '✓';
+
+  const r = data.result || {};
+  const cards = document.getElementById('resultCards');
+  const items = [
+    { l: '客户数', v: r.customer_count ?? '-' },
+    { l: '字段数', v: r.column_count ?? '-' },
+    { l: '已匹配列', v: r.has_template ? `${r.matched_count}/${r.total_mapping}` : '无模板' },
+  ];
+  cards.innerHTML = items.map(c =>
+    `<div class="result-card"><div class="label">${c.l}</div><div class="value">${c.v}</div></div>`
+  ).join('');
+
+  document.getElementById('resultArea').classList.add('show');
+  document.getElementById('resultPlaceholder').style.display = 'none';
+  document.getElementById('stepNum3').classList.add('done');
+  document.getElementById('stepNum3').textContent = '✓';
+}
+
+function onFail(msg) {
+  const bar = document.getElementById('progressBar');
+  bar.classList.add('fail');
+  document.getElementById('progressText').textContent = '处理失败';
+  showError(msg);
+}
+
+async function downloadResult() {
+  if (!taskId) return;
+  try {
+    const resp = await fetch(`/api/task/${taskId}/download`, { headers: getHeaders() });
+    if (!resp.ok) {
+      const err = await resp.json();
+      showError(err.error || '下载失败');
+      return;
+    }
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `result_${taskId}.xlsx`;
+    a.click();
+    URL.revokeObjectURL(url);
+  } catch (e) {
+    showError('下载失败: ' + e.message);
+  }
+}
+
+// --- UI helpers ---
+function showProgress() {
+  document.getElementById('progressArea').classList.add('show');
+  document.getElementById('progressBar').className = 'progress-bar';
+  document.getElementById('progressBar').style.width = '0%';
+}
+function updateProgress(pct, msg) {
+  document.getElementById('progressBar').style.width = pct + '%';
+  document.getElementById('progressText').textContent = `${pct}% — ${msg}`;
+}
+function showError(msg) {
+  const el = document.getElementById('errorBox');
+  el.textContent = msg;
+  el.classList.add('show');
+}
+function hideError() {
+  document.getElementById('errorBox').classList.remove('show');
+}
+function esc(s) {
+  const d = document.createElement('div');
+  d.textContent = s;
+  return d.innerHTML;
+}
+</script>
+</body>
+</html>
