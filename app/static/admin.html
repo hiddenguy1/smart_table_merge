@@ -244,7 +244,7 @@ async function deleteTask(taskId) {
 }
 
 async function cleanupTasks() {
-  if (!confirm('确认清理 7 天前的已完成/失败任务？')) return;
+  if (!confirm('确认清理 7 天前的已完成/失败任务及结果文件？')) return;
   const resp = await fetch('/admin/cleanup', { method: 'POST' });
   const data = await resp.json();
   alert(data.message || '完成');

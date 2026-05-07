@@ -185,15 +185,16 @@ def get_stats() -> Dict[str, Any]:
     }
 
 
-def cleanup_expired(days: int = 7) -> int:
-    """清理 N 天前已完成/失败的任务记录。返回清理数量。"""
+def list_expired_tasks(days: int = 7) -> List[Dict[str, Any]]:
+    """列出 N 天前已完成/失败的任务。"""
     cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
     with get_db() as conn:
         cur = conn.execute(
-            "DELETE FROM tasks WHERE status IN ('done', 'failed') AND created_at < ?",
+            "SELECT * FROM tasks WHERE status IN ('done', 'failed') AND created_at < ? ORDER BY created_at ASC",
             (cutoff,),
         )
-    return cur.rowcount
+        rows = cur.fetchall()
+    return [_row_to_dict(r) for r in rows]
 
 
 # ---------- helpers ----------

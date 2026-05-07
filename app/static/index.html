@@ -83,13 +83,13 @@
     <div class="upload-zone" id="dataZone">
       <div class="icon">📂</div>
       <strong>拖拽或点击选择 xlsx 文件</strong>
-      <p>支持同时上传多个 Excel 数据文件</p>
+      <p>支持同时上传多个 Excel 数据文件，默认最多 20 个、单文件 30MB</p>
       <input type="file" id="dataInput" multiple accept=".xlsx,.xls" style="display:none">
     </div>
     <div class="file-tags" id="dataTags"></div>
 
     <div class="template-row">
-      <label>模板文件（可选）：</label>
+      <label>模板文件（可选，最大 10MB）：</label>
       <button class="btn-outline btn" onclick="document.getElementById('tplInput').click()">选择模板</button>
       <span class="template-name" id="tplName">未选择</span>
       <input type="file" id="tplInput" accept=".xlsx,.xls" style="display:none">
@@ -121,6 +121,7 @@
     <div class="result-area" id="resultArea">
       <div class="result-cards" id="resultCards"></div>
       <button class="btn btn-primary" onclick="downloadResult()">下载 Excel 文件</button>
+      <button class="btn btn-outline" id="forwardBtn" onclick="forwardToAnalysis()" style="margin-left:8px">发送到分析应用 ↗</button>
     </div>
     <p id="resultPlaceholder" style="color:var(--muted);font-size:13px">等待处理完成...</p>
   </div>
@@ -293,6 +294,35 @@ async function downloadResult() {
     URL.revokeObjectURL(url);
   } catch (e) {
     showError('下载失败: ' + e.message);
+  }
+}
+
+async function forwardToAnalysis() {
+  if (!taskId) return;
+  const btn = document.getElementById('forwardBtn');
+  btn.disabled = true;
+  const origText = btn.textContent;
+  btn.innerHTML = '<span class="spinner" style="border-color:var(--accent);border-top-color:transparent"></span> 发送中...';
+  hideError();
+  try {
+    const resp = await fetch(`/api/task/${taskId}/forward`, {
+      method: 'POST', headers: getHeaders()
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      showError(data.error || '转发失败');
+      return;
+    }
+    if (data.redirect_url) {
+      window.open(data.redirect_url, '_blank');
+    } else {
+      showError('转发成功但未返回跳转地址');
+    }
+  } catch (e) {
+    showError('转发失败: ' + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = origText;
   }
 }
 

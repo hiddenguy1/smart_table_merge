@@ -338,9 +338,24 @@ def auto_map(
     merged_by_field = {c["field"]: c for c in merged_columns}
     date_metric_index = build_date_metric_index(merged_columns)
 
-    # 已匹配的 merged field（避免一对多）
-    used_fields: set = set()
+    # 仅「日期指标」字段互斥占用；基础字段允许多列模板共用同一数据源列（常见于仅出现在部分原表的客户行）
+    used_date_metrics: set = set()
     mappings: List[Dict] = []
+
+    def _consume_if_date_metric(field_name: Optional[str]) -> None:
+        if not field_name:
+            return
+        mc = merged_by_field.get(field_name)
+        if mc and mc.get("kind") == "date_metric":
+            used_date_metrics.add(field_name)
+
+    def _can_bind(field_name: str) -> bool:
+        mc = merged_by_field.get(field_name)
+        if not mc:
+            return False
+        if mc.get("kind") != "date_metric":
+            return True
+        return field_name not in used_date_metrics
 
     def _mk(tc: Dict, matched_field, confidence: str, method: str) -> Dict:
         return {
@@ -410,21 +425,20 @@ def auto_map(
         if field in PRIMARY_KEY_ALIASES:
             pk_field = "客户编号"
             mappings.append(_mk(tc, pk_field, "high", "primary_key"))
-            used_fields.add(pk_field)
             tc["_matched"] = True
             continue
         # 先用 template_field 精确匹配
-        if field in merged_fields and field not in used_fields:
+        if field in merged_fields and _can_bind(field):
             mappings.append(_mk(tc, field, "high", "exact"))
-            used_fields.add(field)
+            _consume_if_date_metric(field)
             tc["_matched"] = True
             continue
         # 用 normalized_path 中的每个段去精确匹配 merged field
         matched_segment = False
         for seg in norm_path:
-            if seg != field and seg in merged_fields and seg not in used_fields:
+            if seg != field and seg in merged_fields and _can_bind(seg):
                 mappings.append(_mk(tc, seg, "high", "path_segment"))
-                used_fields.add(seg)
+                _consume_if_date_metric(seg)
                 tc["_matched"] = True
                 matched_segment = True
                 break
@@ -435,9 +449,9 @@ def auto_map(
             for i in range(len(norm_path)):
                 for j in range(i + 1, len(norm_path)):
                     combo = f"{norm_path[i]}__{norm_path[j]}"
-                    if combo in merged_fields and combo not in used_fields:
+                    if combo in merged_fields and _can_bind(combo):
                         mappings.append(_mk(tc, combo, "high", "path_combo"))
-                        used_fields.add(combo)
+                        _consume_if_date_metric(combo)
                         tc["_matched"] = True
                         matched_segment = True
                         break
@@ -462,7 +476,7 @@ def auto_map(
             best = None
             best_score = 0
             for mf in merged_fields:
-                if mf in used_fields:
+                if not _can_bind(mf):
                     continue
                 mc = merged_by_field[mf]
                 if mc.get("kind") != "date_metric":
@@ -489,7 +503,7 @@ def auto_map(
 
             if best and best_score > 0.2:
                 mappings.append(_mk(tc, best, "high" if best_score > 0.5 else "medium", "date_hint"))
-                used_fields.add(best)
+                _consume_if_date_metric(best)
                 tc["_matched"] = True
 
     # 第二轮半：动态/占位日期列 → 按指标族匹配最新日期
@@ -505,7 +519,7 @@ def auto_map(
         preferred_year = date_semantics.get("year") or tc.get("year_hint", "")
 
         def _pick_best(allow_used: bool) -> Tuple[Optional[str], float]:
-            candidates = date_metric_index if allow_used else [item for item in date_metric_index if item["field"] not in used_fields]
+            candidates = date_metric_index if allow_used else [item for item in date_metric_index if _can_bind(item["field"])]
             if preferred_year:
                 year_candidates = [item for item in candidates if item["year"] == preferred_year]
                 if year_candidates:
@@ -534,7 +548,7 @@ def auto_map(
             conf = "high" if best_score > 0.5 else "medium"
             mappings.append(_mk(tc, best, conf, match_method))
             if match_method == "dynamic_date_latest":
-                used_fields.add(best)
+                _consume_if_date_metric(best)
             tc["_matched"] = True
 
     # 第三轮：hint 关键词匹配（非日期字段）
@@ -552,7 +566,7 @@ def auto_map(
         best = None
         best_score = 0
         for mf in merged_fields:
-            if mf in used_fields:
+            if not _can_bind(mf):
                 continue
             mc = merged_by_field[mf]
             # 不匹配日期指标字段
@@ -588,7 +602,53 @@ def auto_map(
 
         if best and best_score > 0.3:
             mappings.append(_mk(tc, best, "high" if best_score > 0.6 else "medium", "keyword"))
-            used_fields.add(best)
+            _consume_if_date_metric(best)
+            tc["_matched"] = True
+
+    # 第四轮：包含 / 后缀匹配（模板短名 ↔ 合并后带年份或 uniq 后缀的字段名）
+    for tc in signed_cols:
+        if tc.get("_matched"):
+            continue
+        if tc.get("date_value") or tc.get("fill_type") == "date_metric":
+            continue
+
+        tf = normalize_text(tc["template_field"])
+        path_segs = [normalize_text(s) for s in (tc.get("normalized_path") or tc.get("header_path") or []) if normalize_text(s)]
+
+        best = None
+        best_score = 0.0
+        for mf in merged_fields:
+            if not _can_bind(mf):
+                continue
+            mc = merged_by_field.get(mf)
+            if not mc or mc.get("kind") == "date_metric":
+                continue
+
+            mf_n = normalize_text(mf)
+            score = 0.0
+            if tf and mf_n:
+                if mf_n == tf:
+                    score = 1.0
+                elif len(tf) >= 2:
+                    if mf_n.endswith("_" + tf):
+                        score = 0.88
+                    elif mf_n.startswith(tf + "_"):
+                        score = 0.82
+                    elif tf in mf_n:
+                        score = 0.75
+            for seg in path_segs:
+                if seg and seg != tf and len(seg) >= 2 and seg in mf_n:
+                    score = max(score, 0.7)
+                    break
+
+            if score > best_score:
+                best_score = score
+                best = mf
+
+        if best and best_score >= 0.7:
+            conf = "high" if best_score >= 0.85 else "medium"
+            mappings.append(_mk(tc, best, conf, "contains_suffix"))
+            _consume_if_date_metric(best)
             tc["_matched"] = True
 
     # 未匹配的 template 列
