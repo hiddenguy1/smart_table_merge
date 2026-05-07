@@ -156,6 +156,41 @@ def export_without_template(
     return output_path
 
 
+def _merge_field_values(row: Dict, fields: List[str], field_sources: Dict[str, List[str]]) -> str:
+    """合并多个同族字段的值，值不同则标注来源。"""
+    entries = []
+    for f in fields:
+        v = row.get(f)
+        if v is None or (isinstance(v, str) and not v.strip()):
+            continue
+        nv = str(v).strip()
+        sources = field_sources.get(f, [])
+        source_name = ""
+        if sources:
+            source_str = sources[0]
+            source_name = Path(source_str).name if "/" in source_str or "\\" in source_str else source_str
+        entries.append((nv, source_name))
+
+    if not entries:
+        return ""
+    if len(entries) == 1:
+        return entries[0][0]
+
+    # 检查所有值是否相同
+    values = [e[0] for e in entries]
+    if len(set(values)) == 1:
+        return values[0]
+
+    # 值不同，标注来源
+    parts = []
+    for val, src in entries:
+        if src:
+            parts.append(f"{val}({src})")
+        else:
+            parts.append(val)
+    return "；".join(parts)
+
+
 # ---------- 模式 B：按模板导出 ----------
 
 def export_with_template(
@@ -168,7 +203,7 @@ def export_with_template(
     按 template 格式导出 xlsx。
 
     template_columns: task.template_columns（有 col_index, header_path, ...）
-    mapping: task.mapping（有 col_index, matched_field, ...）
+    mapping: task.mapping（有 col_index, matched_field, matched_fields, ...）
     rows: task.rows（内部格式，以 customer_id 为 key）
     """
     wb = Workbook()
@@ -186,16 +221,21 @@ def export_with_template(
     # 1. 确定 header 行数
     header_rows = max(len(tc.get("header_path", [])) for tc in sorted_tc)
 
-    # 2. 构建 col_index → matched_field 映射
-    col_to_field: Dict[int, Optional[str]] = {}
+    # 2. 构建 col_index → matched_field(s) 映射
+    col_to_fields: Dict[int, List[str]] = {}
+    col_to_sources: Dict[int, Dict[str, List[str]]] = {}
     for m in sorted_map:
-        col_to_field[m["col_index"]] = m.get("matched_field")
+        fields = m.get("matched_fields", [])
+        if m.get("matched_field") and fields:
+            col_to_fields[m["col_index"]] = fields
+            col_to_sources[m["col_index"]] = m.get("field_sources", {})
 
     # 3. 写入多行表头（动态日期用真实日期替换）
     for ci, tc in enumerate(sorted_tc, start=1):
         path = list(tc.get("header_path", [tc["template_field"]]))
         col_idx = tc["col_index"]
-        matched_field = col_to_field.get(col_idx, "")
+        matched_fields = col_to_fields.get(col_idx, [])
+        matched_field = matched_fields[0] if matched_fields else ""
 
         # 动态日期替换：2026-xx-xx(当天) → matched_field 中的真实日期
         if re.search(r"\d{4}-xx-xx", tc.get("template_field", "")) and matched_field:
@@ -221,14 +261,19 @@ def export_with_template(
         out_row = data_start + ri
         for ci, tc in enumerate(sorted_tc, start=1):
             col_idx = tc["col_index"]
-            field = col_to_field.get(col_idx)
+            fields = col_to_fields.get(col_idx, [])
 
-            if field == PRIMARY_KEY_CN or field == "客户编号":
-                val = row.get(PRIMARY_KEY_INTERNAL)
-            elif field:
-                val = row.get(field)
-            else:
+            if not fields:
                 val = None
+            elif len(fields) == 1:
+                field = fields[0]
+                if field == PRIMARY_KEY_CN or field == "客户编号":
+                    val = row.get(PRIMARY_KEY_INTERNAL)
+                else:
+                    val = row.get(field)
+            else:
+                # 多字段合并显示
+                val = _merge_field_values(row, fields, col_to_sources.get(col_idx, {}))
 
             ws.cell(row=out_row, column=ci, value=as_json_value(val))
             ws.cell(row=out_row, column=ci).border = BORDER

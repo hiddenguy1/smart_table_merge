@@ -16,6 +16,21 @@ SUMMARY_TEXTS = {"合计", "总计", "小计", "汇总", "备注", "说明", "�
 PLACEHOLDER_TOKENS = {"...", "…", "-", "--", "---", "—", "——", "_", "__", "*", "**", "＊", "/", "//"}
 RELATIVE_DATE_HINTS = ("当天", "最新", "最近", "本期", "当前", "latest")
 
+_UNIQ_TAIL_NUM = re.compile(r"_(\d+)$")
+
+
+def canonical_field_merge_key(field: str) -> str:
+    """将 uniq_name 产生的 xxx_2、xxx_3 归并到语义键 xxx；保留 xxx_2024 年份后缀不走此规则。"""
+    if not field:
+        return field
+    m = _UNIQ_TAIL_NUM.search(field)
+    if not m:
+        return field
+    n = int(m.group(1))
+    if 1900 <= n <= 2099:
+        return field
+    return field[: m.start()]
+
 
 def normalize_text(value: object) -> str:
     if isinstance(value, datetime):
@@ -357,13 +372,14 @@ def auto_map(
             return True
         return field_name not in used_date_metrics
 
-    def _mk(tc: Dict, matched_field, confidence: str, method: str) -> Dict:
+    def _mk(tc: Dict, matched_field, confidence: str, method: str, matched_fields: list = None) -> Dict:
         return {
             "template_col": tc["excel_col"],
             "col_index": tc["col_index"],
             "template_field": tc["template_field"],
             "header_path": tc.get("header_path", []),
             "matched_field": matched_field,
+            "matched_fields": matched_fields or ([matched_field] if matched_field else []),
             "confidence": confidence,
             "match_method": method,
         }
@@ -656,6 +672,29 @@ def auto_map(
         if tc.get("_matched"):
             continue
         mappings.append(_mk(tc, None, "none", "unmatched"))
+
+    # 后处理：为已匹配的字段查找同族字段（值不同导致保留的多字段）
+    merged_by_field = {c["field"]: c for c in merged_columns}
+    for m in mappings:
+        main_field = m.get("matched_field")
+        if not main_field:
+            continue
+        main_canon = canonical_field_merge_key(main_field)
+        siblings = []
+        for mc in merged_columns:
+            mf = mc["field"]
+            if mf == main_field:
+                continue
+            if canonical_field_merge_key(mf) == main_canon:
+                siblings.append(mf)
+        if siblings:
+            m["matched_fields"] = [main_field] + sorted(siblings)
+            # 标注来源文件
+            m["field_sources"] = {}
+            for f in m["matched_fields"]:
+                mc = merged_by_field.get(f)
+                if mc:
+                    m["field_sources"][f] = mc.get("source_files", [])
 
     return mappings
 

@@ -134,8 +134,24 @@ def _value_nonempty(v: object) -> bool:
     return True
 
 
+def _normalize_compare_value(v: object) -> str:
+    """标准化值用于比较：统一数字和字符串格式，去除空白。"""
+    if v is None:
+        return ""
+    if isinstance(v, (int, float)):
+        return str(v)
+    text = str(v).strip()
+    # 统一数字格式：去除末尾的 .0
+    if re.match(r"^\d+\.0+$", text):
+        text = text.split(".")[0]
+    return text
+
+
 def collapse_uniq_duplicate_row_fields(row: Dict[str, object]) -> None:
-    """原地合并重复的 uniq 后缀列名为单一字段，取值优先取非空的。"""
+    """原地处理重复的 uniq 后缀列名。
+    - 值全部相同（或只有一个有值）：合并为单一字段
+    - 值不同：保留所有原始字段名，不合并
+    """
     buckets: Dict[str, List[Tuple[str, object]]] = defaultdict(list)
     for k, v in list(row.items()):
         if k == PRIMARY_KEY_INTERNAL:
@@ -150,18 +166,40 @@ def collapse_uniq_duplicate_row_fields(row: Dict[str, object]) -> None:
                 del row[sole_k]
             continue
 
-        merged_val = None
-        for _, v in sorted(pairs, key=lambda kv: (0 if kv[0] == canon else 1, len(kv[0]), kv[0])):
-            if _value_nonempty(v):
-                merged_val = v
-                break
-        if merged_val is None:
-            merged_val = pairs[-1][1]
+        # 提取所有非空值
+        nonempty_pairs = [(k, v) for k, v in pairs if _value_nonempty(v)]
 
-        row[canon] = merged_val
-        for kk, _ in pairs:
-            if kk != canon:
-                del row[kk]
+        if len(nonempty_pairs) <= 1:
+            # 最多一个有值，直接合并
+            merged_val = nonempty_pairs[0][1] if nonempty_pairs else pairs[-1][1]
+            row[canon] = merged_val
+            for kk, _ in pairs:
+                if kk != canon:
+                    del row[kk]
+            continue
+
+        # 检查所有非空值是否相同
+        normalized_values = {_normalize_compare_value(v) for _, v in nonempty_pairs}
+        if len(normalized_values) == 1:
+            # 值全部相同，合并为单一字段
+            merged_val = nonempty_pairs[0][1]
+            row[canon] = merged_val
+            for kk, _ in pairs:
+                if kk != canon:
+                    del row[kk]
+            continue
+
+        # 值不同，保留所有原始字段名
+        # 如果 canon 本身不在 pairs 中，需要将第一个字段重命名为 canon
+        # 以保持字段命名的一致性
+        canon_present = any(k == canon for k, _ in pairs)
+        if not canon_present:
+            # 按字母顺序排序，第一个作为 canon
+            sorted_pairs = sorted(pairs, key=lambda kv: kv[0])
+            first_k, first_v = sorted_pairs[0]
+            row[canon] = first_v
+            del row[first_k]
+            # 其余字段保持原名
 
 
 def extract_years_from_filename(file_name: str) -> List[str]:
