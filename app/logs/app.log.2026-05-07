@@ -1,0 +1,48 @@
+2026-05-07 17:11:31,770 INFO uvicorn.error: Started server process [7364]
+2026-05-07 17:11:31,770 INFO uvicorn.error: Started server process [7364]
+2026-05-07 17:11:31,770 INFO uvicorn.error: Waiting for application startup.
+2026-05-07 17:11:31,770 INFO uvicorn.error: Waiting for application startup.
+2026-05-07 17:11:31,779 INFO uvicorn.error: Application startup complete.
+2026-05-07 17:11:31,779 INFO uvicorn.error: Application startup complete.
+2026-05-07 17:11:31,780 INFO uvicorn.error: Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
+2026-05-07 17:11:31,780 INFO uvicorn.error: Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
+2026-05-07 17:11:34,198 INFO uvicorn.access: 127.0.0.1:63868 - "GET / HTTP/1.1" 200
+2026-05-07 17:12:35,307 INFO uvicorn.access: 127.0.0.1:54515 - "POST /api/process HTTP/1.1" 200
+2026-05-07 17:12:49,137 INFO uvicorn.access: 127.0.0.1:54547 - "GET /api/task/45ea9cb0/status HTTP/1.1" 200
+2026-05-07 17:13:31,317 INFO uvicorn.access: 127.0.0.1:54591 - "POST /api/process HTTP/1.1" 200
+2026-05-07 17:13:50,040 INFO uvicorn.access: 127.0.0.1:63276 - "GET /api/task/ce09cea2/status HTTP/1.1" 200
+2026-05-07 17:14:08,192 INFO uvicorn.access: 127.0.0.1:63294 - "GET /api/task/ce09cea2/download HTTP/1.1" 200
+2026-05-07 17:17:05,526 INFO uvicorn.access: 127.0.0.1:55506 - "GET / HTTP/1.1" 200
+2026-05-07 17:17:05,766 INFO uvicorn.access: 127.0.0.1:55506 - "GET /favicon.ico HTTP/1.1" 404
+2026-05-07 17:28:17,110 INFO uvicorn.error: Started server process [38316]
+2026-05-07 17:28:17,110 INFO uvicorn.error: Started server process [38316]
+2026-05-07 17:28:17,110 INFO uvicorn.error: Waiting for application startup.
+2026-05-07 17:28:17,110 INFO uvicorn.error: Waiting for application startup.
+2026-05-07 17:28:17,111 INFO uvicorn.error: Application startup complete.
+2026-05-07 17:28:17,111 INFO uvicorn.error: Application startup complete.
+2026-05-07 17:28:17,122 ERROR uvicorn.error: [Errno 10048] error while attempting to bind on address ('0.0.0.0', 8000): [winerror 10048] 通常每个套接字地址(协议/网络地址/端口)只允许使用一次。
+2026-05-07 17:28:17,122 ERROR uvicorn.error: [Errno 10048] error while attempting to bind on address ('0.0.0.0', 8000): [winerror 10048] 通常每个套接字地址(协议/网络地址/端口)只允许使用一次。
+2026-05-07 17:28:17,122 INFO uvicorn.error: Waiting for application shutdown.
+2026-05-07 17:28:17,122 INFO uvicorn.error: Waiting for application shutdown.
+2026-05-07 17:28:17,122 INFO uvicorn.error: Application shutdown complete.
+2026-05-07 17:28:17,122 INFO uvicorn.error: Application shutdown complete.
+2026-05-07 17:28:19,503 INFO uvicorn.access: 127.0.0.1:50860 - "GET /api/task/ce09cea2/status HTTP/1.1" 200
+2026-05-07 17:28:54,009 INFO uvicorn.access: 127.0.0.1:60865 - "GET / HTTP/1.1" 200
+2026-05-07 17:29:07,412 INFO uvicorn.access: 127.0.0.1:60883 - "POST /api/process HTTP/1.1" 200
+2026-05-07 17:29:23,551 INFO uvicorn.access: 127.0.0.1:60900 - "GET /api/task/b766a57b/status HTTP/1.1" 200
+2026-05-07 17:29:38,150 INFO uvicorn.access: 127.0.0.1:59869 - "GET /api/task/b766a57b/download HTTP/1.1" 200
+2026-05-07 17:31:07,530 INFO uvicorn.error: Started server process [26792]
+2026-05-07 17:31:07,530 INFO uvicorn.error: Started server process [26792]
+2026-05-07 17:31:07,531 INFO uvicorn.error: Waiting for application startup.
+2026-05-07 17:31:07,531 INFO uvicorn.error: Waiting for application startup.
+2026-05-07 17:31:07,532 INFO uvicorn.error: Application startup complete.
+2026-05-07 17:31:07,532 INFO uvicorn.error: Application startup complete.
+2026-05-07 17:31:07,533 INFO uvicorn.error: Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
+2026-05-07 17:31:07,533 INFO uvicorn.error: Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
+2026-05-07 17:31:08,267 INFO uvicorn.access: 127.0.0.1:53685 - "GET / HTTP/1.1" 200
+2026-05-07 17:31:45,038 INFO uvicorn.access: 127.0.0.1:49781 - "POST /api/process HTTP/1.1" 200
+2026-05-07 17:32:00,552 INFO uvicorn.access: 127.0.0.1:56377 - "GET /api/task/44564a5f/status HTTP/1.1" 200
+2026-05-07 17:32:14,446 INFO uvicorn.access: 127.0.0.1:50144 - "GET /api/task/44564a5f/download HTTP/1.1" 200
+2026-05-07 17:36:36,126 INFO uvicorn.access: 127.0.0.1:58364 - "POST /api/process HTTP/1.1" 200
+2026-05-07 17:36:52,906 INFO uvicorn.access: 127.0.0.1:58420 - "GET /api/task/7738302c/status HTTP/1.1" 200
+2026-05-07 17:37:08,764 INFO uvicorn.access: 127.0.0.1:58438 - "GET /api/task/7738302c/download HTTP/1.1" 200

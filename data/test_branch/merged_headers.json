@@ -1,0 +1,30 @@
+{
+  "input_files": [
+    "data\\test_branch\\branch_multi_1.xlsx",
+    "data\\test_branch\\branch_multi_2.xlsx",
+    "data\\test_branch\\branch_simple_1.xlsx"
+  ],
+  "source_headers": {
+    "branch_multi_1.xlsx": [
+      "2026-01-31__活期存款年日均(合计)万",
+      "2026-02-09__活期存款年日均(合计)万"
+    ],
+    "branch_multi_2.xlsx": [
+      "2026-03-31__定期存款年日均(合计)万",
+      "2026-04-30__定期存款年日均(合计)万"
+    ],
+    "branch_simple_1.xlsx": [
+      "AUM年日均(合计)万",
+      "客户经理数"
+    ]
+  },
+  "merged_header_count": 6,
+  "merged_headers": [
+    "2026-01-31__活期存款年日均(合计)万",
+    "2026-02-09__活期存款年日均(合计)万",
+    "2026-03-31__定期存款年日均(合计)万",
+    "2026-04-30__定期存款年日均(合计)万",
+    "AUM年日均(合计)万",
+    "客户经理数"
+  ]
+}

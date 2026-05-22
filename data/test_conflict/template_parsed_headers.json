@@ -1,0 +1,20 @@
+{
+  "template_file": "data\\test_conflict_template.xlsx",
+  "template_header_count": 3,
+  "template_headers": [
+    "客户编号",
+    "客户名称",
+    "AUM年日均(合计)万"
+  ],
+  "template_header_paths": [
+    "客户编号",
+    "客户名称",
+    "AUM年日均(合计)万"
+  ],
+  "mapping_summary": {
+    "total": 3,
+    "matched": 3,
+    "high_confidence": 3,
+    "unmatched": []
+  }
+}

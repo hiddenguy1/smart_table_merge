@@ -16,6 +16,8 @@ YEAR_PATTERN = re.compile(r"(20\d{2})")
 PRIMARY_KEY_CN = "客户编号"
 PRIMARY_KEY_INTERNAL = "customer_id"
 PRIMARY_KEY_ALIASES = {"客户编号", "客户号", "CustomerID", "customer_id", "客户代码"}
+PRIMARY_KEY_FALLBACK_CN = "分行号"
+PRIMARY_KEY_FALLBACK_ALIASES = {"分行号", "分行编号", "分行代码", "branch_id", "BranchID", "分行ID"}
 INVALID_CUSTOMER_ID_TEXTS = {
     "-",
     "—",
@@ -147,6 +149,52 @@ def _normalize_compare_value(v: object) -> str:
     return text
 
 
+def _format_value_for_display(v: object) -> str:
+    """把单元格值格式化为可读字符串，用于同主键冲突时的内联展示。"""
+    if v is None:
+        return ""
+    if isinstance(v, datetime):
+        return v.strftime("%Y-%m-%d")
+    if isinstance(v, date):
+        return v.strftime("%Y-%m-%d")
+    if isinstance(v, float):
+        import math
+        if math.isnan(v) or math.isinf(v):
+            return ""
+        if v == int(v):
+            return str(int(v))
+        return str(v)
+    return str(v).strip()
+
+
+def _resolve_intra_file_cell_conflicts(
+    merged: Dict[str, Dict[str, object]],
+    cell_log: Dict[str, Dict[str, List[Tuple[int, object]]]],
+) -> None:
+    """单文件解析完后，把同主键同字段出现多个不同值的单元格归并展示。
+
+    - 只出现一次：保持 last-write-wins 结果不动
+    - 多次出现且所有非空值等价：保留任意一个非空值
+    - 多次出现且非空值有差异：拼成 "v1(行N)；v2(行M)" 字符串写回 merged
+    """
+    for cid, fields in cell_log.items():
+        if cid not in merged:
+            continue
+        for h, entries in fields.items():
+            if len(entries) <= 1:
+                continue
+            nonempty = [(r, v) for r, v in entries if _value_nonempty(v)]
+            if len(nonempty) <= 1:
+                merged[cid][h] = nonempty[0][1] if nonempty else None
+                continue
+            normalized = {_normalize_compare_value(v) for _, v in nonempty}
+            if len(normalized) == 1:
+                merged[cid][h] = nonempty[0][1]
+                continue
+            parts = [f"{_format_value_for_display(v)}(行{r})" for r, v in nonempty]
+            merged[cid][h] = "；".join(parts)
+
+
 def collapse_uniq_duplicate_row_fields(row: Dict[str, object]) -> None:
     """原地处理重复的 uniq 后缀列名。
     - 值全部相同（或只有一个有值）：合并为单一字段
@@ -213,6 +261,44 @@ def extract_years_from_filename(file_name: str) -> List[str]:
     return result
 
 
+def detect_primary_key(files: List[Path]) -> Tuple[str, set]:
+    """扫描所有文件的前5行，自动判断主键类型。
+    规则：
+      - 所有文件都包含"客户编号"相关别名 → 返回 ("客户编号", PRIMARY_KEY_ALIASES)
+      - 所有文件都包含"分行号"相关别名 → 返回 ("分行号", PRIMARY_KEY_FALLBACK_ALIASES)
+      - 以上都不满足 → 报错
+    """
+    has_customer = True
+    has_branch = True
+    for f in files:
+        wb = load_workbook(f, data_only=True, read_only=True)
+        try:
+            ws = wb.active
+            file_has_customer = False
+            file_has_branch = False
+            for row in ws.iter_rows(min_row=1, max_row=5, values_only=True):
+                for v in row:
+                    text = normalize_text(v)
+                    if any(alias in text for alias in PRIMARY_KEY_ALIASES):
+                        file_has_customer = True
+                    if any(alias in text for alias in PRIMARY_KEY_FALLBACK_ALIASES):
+                        file_has_branch = True
+            if not file_has_customer:
+                has_customer = False
+            if not file_has_branch:
+                has_branch = False
+        finally:
+            wb.close()
+
+    if has_customer:
+        return PRIMARY_KEY_CN, PRIMARY_KEY_ALIASES
+    if has_branch:
+        return PRIMARY_KEY_FALLBACK_CN, PRIMARY_KEY_FALLBACK_ALIASES
+    raise ValueError(
+        "无法确定主键类型。请确保所有文件都包含'客户编号'或都包含'分行号'。"
+    )
+
+
 def collect_input_files(inputs: Sequence[str]) -> List[Path]:
     files: List[Path] = []
     for raw in inputs:
@@ -236,13 +322,13 @@ def collect_input_files(inputs: Sequence[str]) -> List[Path]:
     return out
 
 
-def detect_table_type(path_or_df) -> str:
+def detect_table_type(path_or_df, key_aliases: Optional[set] = None) -> str:
     """检测表类型。接受 Path 或 pandas DataFrame。"""
     if isinstance(path_or_df, Path) or isinstance(path_or_df, str):
         wb = load_workbook(path_or_df, data_only=True)
         try:
             ws = wb.active
-            customer_col = _find_customer_col(ws, ws.max_row, ws.max_column)
+            customer_col = _find_customer_col(ws, ws.max_row, ws.max_column, key_aliases=key_aliases)
             for r in range(1, min(6, ws.max_row) + 1):
                 date_hits = 0
                 for c in range(1, ws.max_column + 1):
@@ -257,7 +343,7 @@ def detect_table_type(path_or_df) -> str:
             wb.close()
     else:
         df = path_or_df
-        customer_col = _find_customer_col(df, len(df) - 1, len(df.columns) - 1, is_df=True)
+        customer_col = _find_customer_col(df, len(df) - 1, len(df.columns) - 1, is_df=True, key_aliases=key_aliases)
         for r in range(min(6, len(df))):
             date_hits = 0
             for c in range(len(df.columns)):
@@ -270,8 +356,9 @@ def detect_table_type(path_or_df) -> str:
         return "simple"
 
 
-def _find_customer_col(ws_or_df, max_row: int, max_col: int, *, is_df: bool = False) -> int:
+def _find_customer_col(ws_or_df, max_row: int, max_col: int, *, is_df: bool = False, key_aliases: Optional[set] = None) -> int:
     """自动检测客户编号列。返回 1-based 列号(openpyxl) 或 0-based 索引(df)。"""
+    aliases = key_aliases if key_aliases is not None else PRIMARY_KEY_ALIASES
     if is_df:
         row_start, row_end = 0, min(5, max_row + 1)
         col_start, col_end = 0, max_col + 1
@@ -285,7 +372,7 @@ def _find_customer_col(ws_or_df, max_row: int, max_col: int, *, is_df: bool = Fa
             else:
                 val = ws_or_df.cell(r, c).value
             text = normalize_text(val)
-            if any(alias in text for alias in PRIMARY_KEY_ALIASES):
+            if any(alias in text for alias in aliases):
                 return c
     return 0 if is_df else 1
 
@@ -406,12 +493,12 @@ def _resolve_schema_header_path(header_path: List[str], new_field: str, kind: st
     return split_field_to_path(new_field)
 
 
-def parse_multi_table(path: Path) -> Tuple[Dict[str, Dict[str, object]], List[str], Dict[str, object]]:
+def parse_multi_table(path: Path, key_aliases: Optional[set] = None) -> Tuple[Dict[str, Dict[str, object]], List[str], Dict[str, object]]:
     wb = load_workbook(path, data_only=True)
     try:
         ws = wb.active
 
-        customer_col = _find_customer_col(ws, ws.max_row, ws.max_column)
+        customer_col = _find_customer_col(ws, ws.max_row, ws.max_column, key_aliases=key_aliases)
 
         date_row = None
         for r in range(1, min(6, ws.max_row) + 1):
@@ -450,6 +537,7 @@ def parse_multi_table(path: Path) -> Tuple[Dict[str, Dict[str, object]], List[st
             raw_header_path_by_col[c] = raw_header_path
 
         merged: Dict[str, Dict[str, object]] = {}
+        cell_log: Dict[str, Dict[str, List[Tuple[int, object]]]] = defaultdict(lambda: defaultdict(list))
         dup_warned: set = set()
         for r in range(data_start_row, ws.max_row + 1):
             cid_raw = ws.cell(r, customer_col).value
@@ -457,11 +545,14 @@ def parse_multi_table(path: Path) -> Tuple[Dict[str, Dict[str, object]], List[st
                 continue
             cid = normalize_customer_id(cid_raw)
             if cid in merged and cid not in dup_warned:
-                logger.warning("客户编号 '%s' 在表中重复出现(行 %d)，数据将被合并/覆盖", cid, r)
+                logger.warning("主键 '%s' 在本表重复出现(行 %d)，差异字段将按行号合并展示", cid, r)
                 dup_warned.add(cid)
             row = merged.setdefault(cid, {PRIMARY_KEY_INTERNAL: cid})
             for c, h in col_to_header.items():
-                row[h] = ws.cell(r, c).value
+                v = ws.cell(r, c).value
+                cell_log[cid][h].append((r, v))
+                row[h] = v
+        _resolve_intra_file_cell_conflicts(merged, cell_log)
 
         schema_columns = []
         for c, h in col_to_header.items():
@@ -488,15 +579,15 @@ def parse_multi_table(path: Path) -> Tuple[Dict[str, Dict[str, object]], List[st
         wb.close()
 
 
-def parse_simple_table(path: Path) -> Tuple[Dict[str, Dict[str, object]], List[str], Dict[str, object]]:
+def parse_simple_table(path: Path, key_aliases: Optional[set] = None) -> Tuple[Dict[str, Dict[str, object]], List[str], Dict[str, object]]:
     wb = load_workbook(path, data_only=True)
     try:
         ws = wb.active
 
         header_row = _find_simple_header_row(ws, ws.max_row, ws.max_column)
-        header_start_row = _find_header_start_row_ws(ws, header_row, _find_customer_col(ws, ws.max_row, ws.max_column))
+        header_start_row = _find_header_start_row_ws(ws, header_row, _find_customer_col(ws, ws.max_row, ws.max_column, key_aliases=key_aliases))
         headers = [normalize_text(ws.cell(header_row, c).value) for c in range(1, ws.max_column + 1)]
-        customer_col = _find_customer_col(ws, ws.max_row, ws.max_column)
+        customer_col = _find_customer_col(ws, ws.max_row, ws.max_column, key_aliases=key_aliases)
         anchor_map = _build_merged_anchor_map(ws, header_row)
 
         header_used: Dict[str, int] = {}
@@ -511,6 +602,7 @@ def parse_simple_table(path: Path) -> Tuple[Dict[str, Dict[str, object]], List[s
             raw_header_path_by_col[c] = _normalize_base_header_path(raw_header_path, col_to_header[c])
 
         merged: Dict[str, Dict[str, object]] = {}
+        cell_log: Dict[str, Dict[str, List[Tuple[int, object]]]] = defaultdict(lambda: defaultdict(list))
         dup_warned: set = set()
         for r in range(header_row + 1, ws.max_row + 1):
             cid_raw = ws.cell(r, customer_col).value
@@ -518,11 +610,14 @@ def parse_simple_table(path: Path) -> Tuple[Dict[str, Dict[str, object]], List[s
                 continue
             cid = normalize_customer_id(cid_raw)
             if cid in merged and cid not in dup_warned:
-                logger.warning("客户编号 '%s' 在表中重复出现(行 %d)，数据将被合并/覆盖", cid, r)
+                logger.warning("主键 '%s' 在本表重复出现(行 %d)，差异字段将按行号合并展示", cid, r)
                 dup_warned.add(cid)
             row = merged.setdefault(cid, {PRIMARY_KEY_INTERNAL: cid})
             for c, h in col_to_header.items():
-                row[h] = ws.cell(r, c).value
+                v = ws.cell(r, c).value
+                cell_log[cid][h].append((r, v))
+                row[h] = v
+        _resolve_intra_file_cell_conflicts(merged, cell_log)
 
         schema_columns = []
         for c, h in col_to_header.items():
@@ -560,7 +655,9 @@ def split_field_to_path(field: str) -> List[str]:
     return ["基础信息"] + parts
 
 
-def merge_n_tables(files: List[Path]) -> Tuple[List[Dict[str, object]], Dict[str, List[str]], List[Dict[str, object]]]:
+def merge_n_tables(files: List[Path]) -> Tuple[List[Dict[str, object]], Dict[str, List[str]], List[Dict[str, object]], str]:
+    pk_cn, pk_aliases = detect_primary_key(files)
+
     all_rows: Dict[str, Dict[str, object]] = {}
     source_headers: Dict[str, List[str]] = {}
     table_schemas: List[Dict[str, object]] = []
@@ -569,11 +666,11 @@ def merge_n_tables(files: List[Path]) -> Tuple[List[Dict[str, object]], Dict[str
     header_occurrences: Dict[str, int] = {}
 
     for file in files:
-        t = detect_table_type(file)
+        t = detect_table_type(file, pk_aliases)
         if t == "multi":
-            part_rows, part_headers, schema = parse_multi_table(file)
+            part_rows, part_headers, schema = parse_multi_table(file, pk_aliases)
         else:
-            part_rows, part_headers, schema = parse_simple_table(file)
+            part_rows, part_headers, schema = parse_simple_table(file, pk_aliases)
 
         years = extract_years_from_filename(file.name)
         file_year = years[0] if years else ""
@@ -589,7 +686,9 @@ def merge_n_tables(files: List[Path]) -> Tuple[List[Dict[str, object]], Dict[str
                 base = f"{h}_{file_year}"
             else:
                 base = h
-            rename[h] = uniq_name(base, global_used)
+            # 使用 canonical key 进行全局去重，避免表内去重后缀与全局去重后缀冲突
+            canon = canonical_field_merge_key(base)
+            rename[h] = uniq_name(canon, global_used)
         source_headers[file.name] = [rename[h] for h in part_headers]
 
         schema_columns = []
@@ -625,7 +724,7 @@ def merge_n_tables(files: List[Path]) -> Tuple[List[Dict[str, object]], Dict[str
         collapse_uniq_duplicate_row_fields(rec)
 
     rows = [all_rows[k] for k in sorted(all_rows.keys())]
-    return rows, source_headers, table_schemas
+    return rows, source_headers, table_schemas, pk_cn
 
 
 def build_column_map(
@@ -663,13 +762,13 @@ def build_column_map(
     return column_map
 
 
-def convert_rows_for_json(rows: List[Dict[str, object]]) -> List[Dict[str, object]]:
+def convert_rows_for_json(rows: List[Dict[str, object]], pk_cn: str = PRIMARY_KEY_CN) -> List[Dict[str, object]]:
     out_rows: List[Dict[str, object]] = []
     for row in rows:
         new_row: Dict[str, object] = {}
         for k, v in row.items():
             if k == PRIMARY_KEY_INTERNAL:
-                new_row[PRIMARY_KEY_CN] = as_json_value(v)
+                new_row[pk_cn] = as_json_value(v)
             else:
                 new_row[k] = as_json_value(v)
         out_rows.append(new_row)
@@ -686,12 +785,12 @@ def main() -> None:
     if not files:
         raise FileNotFoundError("没有找到可用的输入xlsx文件")
 
-    rows, source_headers, table_schemas = merge_n_tables(files)
+    rows, source_headers, table_schemas, pk_cn = merge_n_tables(files)
     column_map = build_column_map(rows, source_headers, table_schemas)
     merged_headers = [item["field"] for item in column_map]
     payload = {
         "datasetMeta": {
-            "primary_key": PRIMARY_KEY_CN,
+            "primary_key": pk_cn,
             "input_files": [str(f) for f in files],
             "source_file_count": len(files),
             "customer_count": len(rows),
@@ -701,7 +800,7 @@ def main() -> None:
         "columnMap": column_map,
         # 兼容 merged_headers.json 的扁平字段样式
         "merged_headers": merged_headers,
-        "rows": convert_rows_for_json(rows),
+        "rows": convert_rows_for_json(rows, pk_cn),
     }
     compact_payload = {
         "input_files": [str(f) for f in files],
@@ -727,9 +826,11 @@ def main() -> None:
 def merge_n_tables_fast(
     files: List[Path],
     progress_cb=None,
-) -> Tuple[List[Dict[str, object]], Dict[str, List[str]], List[Dict[str, object]]]:
+) -> Tuple[List[Dict[str, object]], Dict[str, List[str]], List[Dict[str, object]], str]:
     """pandas + calamine 加速版合并。progress_cb(current, total, message) 可选。"""
     import pandas as pd
+
+    pk_cn, pk_aliases = detect_primary_key(files)
 
     total = len(files)
     all_rows: Dict[str, Dict[str, object]] = {}
@@ -750,12 +851,12 @@ def merge_n_tables_fast(
         wb = load_workbook(file, data_only=True)
         ws = wb.active
 
-        t = detect_table_type(df)
+        t = detect_table_type(df, pk_aliases)
 
         if t == "multi":
-            part_rows, part_headers, schema = _parse_multi_from_df(df, ws=ws)
+            part_rows, part_headers, schema = _parse_multi_from_df(df, ws=ws, key_aliases=pk_aliases)
         else:
-            part_rows, part_headers, schema = _parse_simple_from_df(df, ws=ws)
+            part_rows, part_headers, schema = _parse_simple_from_df(df, ws=ws, key_aliases=pk_aliases)
 
         wb.close()
 
@@ -774,7 +875,9 @@ def merge_n_tables_fast(
                 base = f"{h}_{file_year}"
             else:
                 base = h
-            rename[h] = uniq_name(base, global_used)
+            # 使用 canonical key 进行全局去重，避免表内去重后缀与全局去重后缀冲突
+            canon = canonical_field_merge_key(base)
+            rename[h] = uniq_name(canon, global_used)
         source_headers[file.name] = [rename[h] for h in part_headers]
 
         schema_columns = []
@@ -813,17 +916,18 @@ def merge_n_tables_fast(
         collapse_uniq_duplicate_row_fields(rec)
 
     rows = [all_rows[k] for k in sorted(all_rows.keys())]
-    return rows, source_headers, table_schemas
+    return rows, source_headers, table_schemas, pk_cn
 
 
 def _parse_multi_from_df(
     df,
     ws=None,
+    key_aliases: Optional[set] = None,
 ) -> Tuple[Dict[str, Dict[str, object]], List[str], Dict[str, object]]:
     """从 pandas DataFrame 解析 multi 类型表。"""
     import pandas as pd
 
-    customer_col = _find_customer_col(df, len(df) - 1, len(df.columns) - 1, is_df=True)
+    customer_col = _find_customer_col(df, len(df) - 1, len(df.columns) - 1, is_df=True, key_aliases=key_aliases)
 
     date_row = None
     for r in range(min(6, len(df))):
@@ -868,21 +972,25 @@ def _parse_multi_from_df(
         raw_header_path_by_col[c] = raw_header_path
 
     merged: Dict[str, Dict[str, object]] = {}
+    cell_log: Dict[str, Dict[str, List[Tuple[int, object]]]] = defaultdict(lambda: defaultdict(list))
     dup_warned: set = set()
     for r in range(data_start, len(df)):
         cid_raw = df.iat[r, customer_col]
         if not is_valid_customer_id(cid_raw):
             continue
         cid = normalize_customer_id(cid_raw)
+        excel_row = r + 1
         if cid in merged and cid not in dup_warned:
-            logger.warning("客户编号 '%s' 在表中重复出现(行 %d)，数据将被合并/覆盖", cid, r + 1)
+            logger.warning("主键 '%s' 在本表重复出现(行 %d)，差异字段将按行号合并展示", cid, excel_row)
             dup_warned.add(cid)
         row = merged.setdefault(cid, {PRIMARY_KEY_INTERNAL: cid})
         for c, h in col_to_header.items():
             val = df.iat[r, c]
             if pd.isna(val):
                 val = None
+            cell_log[cid][h].append((excel_row, val))
             row[h] = val
+    _resolve_intra_file_cell_conflicts(merged, cell_log)
 
     schema_columns = []
     for c, h in col_to_header.items():
@@ -901,12 +1009,13 @@ def _parse_multi_from_df(
 def _parse_simple_from_df(
     df,
     ws=None,
+    key_aliases: Optional[set] = None,
 ) -> Tuple[Dict[str, Dict[str, object]], List[str], Dict[str, object]]:
     """从 pandas DataFrame 解析 simple 类型表。"""
     import pandas as pd
     header_row = _find_simple_header_row(df, len(df) - 1, len(df.columns) - 1, is_df=True)
     headers = [normalize_text(df.iat[header_row, c]) for c in range(len(df.columns))]
-    customer_col = _find_customer_col(df, len(df) - 1, len(df.columns) - 1, is_df=True)
+    customer_col = _find_customer_col(df, len(df) - 1, len(df.columns) - 1, is_df=True, key_aliases=key_aliases)
     header_start_row = header_row + 1
     anchor_map: Dict[Tuple[int, int], Tuple[int, int]] = {}
     if ws is not None:
@@ -927,21 +1036,25 @@ def _parse_simple_from_df(
         raw_header_path_by_col[c] = _normalize_base_header_path(raw_header_path, col_to_header[c])
 
     merged: Dict[str, Dict[str, object]] = {}
+    cell_log: Dict[str, Dict[str, List[Tuple[int, object]]]] = defaultdict(lambda: defaultdict(list))
     dup_warned: set = set()
     for r in range(header_row + 1, len(df)):
         cid_raw = df.iat[r, customer_col]
         if not is_valid_customer_id(cid_raw):
             continue
         cid = normalize_customer_id(cid_raw)
+        excel_row = r + 1
         if cid in merged and cid not in dup_warned:
-            logger.warning("客户编号 '%s' 在表中重复出现(行 %d)，数据将被合并/覆盖", cid, r + 1)
+            logger.warning("主键 '%s' 在本表重复出现(行 %d)，差异字段将按行号合并展示", cid, excel_row)
             dup_warned.add(cid)
         row = merged.setdefault(cid, {PRIMARY_KEY_INTERNAL: cid})
         for c, h in col_to_header.items():
             val = df.iat[r, c]
             if pd.isna(val):
                 val = None
+            cell_log[cid][h].append((excel_row, val))
             row[h] = val
+    _resolve_intra_file_cell_conflicts(merged, cell_log)
 
     schema_columns = []
     for c, h in col_to_header.items():

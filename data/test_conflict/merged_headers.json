@@ -1,0 +1,23 @@
+{
+  "input_files": [
+    "data\\test_conflict\\client_2025.xlsx",
+    "data\\test_conflict\\client_2026.xlsx"
+  ],
+  "source_headers": {
+    "client_2025.xlsx": [
+      "客户名称_2025",
+      "AUM年日均(合计)万_2025"
+    ],
+    "client_2026.xlsx": [
+      "客户名称_2026",
+      "AUM年日均(合计)万_2026"
+    ]
+  },
+  "merged_header_count": 4,
+  "merged_headers": [
+    "AUM年日均(合计)万_2025",
+    "AUM年日均(合计)万_2026",
+    "客户名称_2025",
+    "客户名称_2026"
+  ]
+}

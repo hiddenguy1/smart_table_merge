@@ -86,12 +86,14 @@ def export_without_template(
     columns: List[Dict],
     rows: List[Dict],
     output_path: Optional[Path] = None,
+    primary_key_cn: Optional[str] = None,
 ) -> Path:
     """
     直接用 step1 合并数据导出 xlsx。
 
     columns: task.columns（有 field, header_path, kind）
     rows: task.rows（内部格式，以 customer_id 为 key）
+    primary_key_cn: 主键中文名，缺省取 PRIMARY_KEY_CN（"客户编号"）。
     """
     wb = Workbook()
     ws = wb.active
@@ -101,9 +103,10 @@ def export_without_template(
         raise ValueError("没有可导出的列")
 
     # 1. 在列首插入主键列
+    pk_cn = primary_key_cn or PRIMARY_KEY_CN
     pk_col = {
         "field": PRIMARY_KEY_INTERNAL,
-        "header_path": [PRIMARY_KEY_CN],
+        "header_path": [pk_cn],
         "kind": "base",
     }
     all_cols = [pk_col] + columns
@@ -198,6 +201,7 @@ def export_with_template(
     mapping: List[Dict],
     rows: List[Dict],
     output_path: Optional[Path] = None,
+    primary_key_cn: Optional[str] = None,
 ) -> Path:
     """
     按 template 格式导出 xlsx。
@@ -257,6 +261,7 @@ def export_with_template(
 
     # 5. 写入数据行
     data_start = header_rows + 1
+    pk_cn = primary_key_cn or PRIMARY_KEY_CN
     for ri, row in enumerate(rows):
         out_row = data_start + ri
         for ci, tc in enumerate(sorted_tc, start=1):
@@ -267,7 +272,7 @@ def export_with_template(
                 val = None
             elif len(fields) == 1:
                 field = fields[0]
-                if field == PRIMARY_KEY_CN or field == "客户编号":
+                if field == pk_cn or field in {"客户编号", "分行号"}:
                     val = row.get(PRIMARY_KEY_INTERNAL)
                 else:
                     val = row.get(field)

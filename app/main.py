@@ -521,16 +521,16 @@ async def _run_pipeline(
             result = await run_in_threadpool(
                 _step1_merge, task_id, data_files
             )
-            rows, columns, source_headers = result["rows"], result["columns"], result["source_headers"]
+            rows, columns, source_headers, pk_cn = result["rows"], result["columns"], result["source_headers"], result["primary_key_cn"]
 
             # Step2 + Step3: 根据是否有模板选择路径
             if template_path and template_path.exists():
                 output_path = await run_in_threadpool(
-                    _step2_and_step3_with_template, task_id, rows, columns, template_path
+                    _step2_and_step3_with_template, task_id, rows, columns, template_path, pk_cn
                 )
             else:
                 output_path = await run_in_threadpool(
-                    _step3_without_template, task_id, rows, columns
+                    _step3_without_template, task_id, rows, columns, pk_cn
                 )
 
             update_task(
@@ -564,18 +564,18 @@ def _step1_merge(task_id: str, data_files: List[Path]) -> Dict:
         pct = min(int(current / max(total, 1) * 40), 40)
         update_task(task_id, progress=pct, message=f"合并中: {msg}")
 
-    rows, source_headers, table_schemas = merge_n_tables_fast(data_files, progress_cb=progress_cb)
+    rows, source_headers, table_schemas, pk_cn = merge_n_tables_fast(data_files, progress_cb=progress_cb)
     columns = build_column_map(rows, source_headers, table_schemas)
 
     update_task(
         task_id,
         progress=40,
-        message=f"合并完成: {len(rows)} 个客户, {len(columns)} 个字段",
+        message=f"合并完成: {len(rows)} 个{pk_cn}, {len(columns)} 个字段",
         customer_count=len(rows),
         column_count=len(columns),
     )
 
-    return {"rows": rows, "columns": columns, "source_headers": source_headers}
+    return {"rows": rows, "columns": columns, "source_headers": source_headers, "primary_key_cn": pk_cn}
 
 
 def _step2_and_step3_with_template(
@@ -583,6 +583,7 @@ def _step2_and_step3_with_template(
     rows: List[Dict],
     columns: List[Dict],
     template_path: Path,
+    primary_key_cn: str,
 ) -> Path:
     """Step2: 解析模板 + 自动映射 → Step3: 按模板导出。"""
     update_task(task_id, progress=45, message="解析模板表头...")
@@ -592,7 +593,7 @@ def _step2_and_step3_with_template(
 
     update_task(task_id, progress=55, message="自动映射字段...")
 
-    mapping = auto_map(template_columns, columns)
+    mapping = auto_map(template_columns, columns, primary_key_cn=primary_key_cn)
     matched = sum(1 for m in mapping if m.get("matched_field"))
 
     update_task(
@@ -604,7 +605,7 @@ def _step2_and_step3_with_template(
     )
 
     output_path = OUTPUT_DIR / f"result_{task_id}.xlsx"
-    export_with_template(template_columns, mapping, rows, output_path)
+    export_with_template(template_columns, mapping, rows, output_path, primary_key_cn=primary_key_cn)
 
     return output_path
 
@@ -613,11 +614,12 @@ def _step3_without_template(
     task_id: str,
     rows: List[Dict],
     columns: List[Dict],
+    primary_key_cn: str,
 ) -> Path:
     """Step3: 无模板导出。"""
     update_task(task_id, progress=70, message="正在生成文件...")
 
     output_path = OUTPUT_DIR / f"result_{task_id}.xlsx"
-    export_without_template(columns, rows, output_path)
+    export_without_template(columns, rows, output_path, primary_key_cn=primary_key_cn)
 
     return output_path

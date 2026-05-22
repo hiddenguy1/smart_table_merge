@@ -1,0 +1,16 @@
+2026-05-15 15:40:05,705 INFO uvicorn.error: Started server process [87364]
+2026-05-15 15:40:05,705 INFO uvicorn.error: Started server process [87364]
+2026-05-15 15:40:05,706 INFO uvicorn.error: Waiting for application startup.
+2026-05-15 15:40:05,706 INFO uvicorn.error: Waiting for application startup.
+2026-05-15 15:40:05,728 INFO uvicorn.error: Application startup complete.
+2026-05-15 15:40:05,728 INFO uvicorn.error: Application startup complete.
+2026-05-15 15:40:05,729 INFO uvicorn.error: Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
+2026-05-15 15:40:05,729 INFO uvicorn.error: Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
+2026-05-15 15:44:35,987 INFO uvicorn.error: Shutting down
+2026-05-15 15:44:35,987 INFO uvicorn.error: Shutting down
+2026-05-15 15:44:36,095 INFO uvicorn.error: Waiting for application shutdown.
+2026-05-15 15:44:36,095 INFO uvicorn.error: Waiting for application shutdown.
+2026-05-15 15:44:36,097 INFO uvicorn.error: Application shutdown complete.
+2026-05-15 15:44:36,097 INFO uvicorn.error: Application shutdown complete.
+2026-05-15 15:44:36,099 INFO uvicorn.error: Finished server process [87364]
+2026-05-15 15:44:36,099 INFO uvicorn.error: Finished server process [87364]

@@ -12,6 +12,7 @@ from openpyxl.utils import get_column_letter
 DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 YEAR_PATTERN = re.compile(r"(20\d{2})")
 PRIMARY_KEY_ALIASES = {"客户编号", "客户号", "customerid", "customer_id", "客户代码"}
+PRIMARY_KEY_FALLBACK_ALIASES = {"分行号", "分行编号", "分行代码", "branch_id", "BranchID", "分行ID"}
 SUMMARY_TEXTS = {"合计", "总计", "小计", "汇总", "备注", "说明", "注", "合并"}
 PLACEHOLDER_TOKENS = {"...", "…", "-", "--", "---", "—", "——", "_", "__", "*", "**", "＊", "/", "//"}
 RELATIVE_DATE_HINTS = ("当天", "最新", "最近", "本期", "当前", "latest")
@@ -26,10 +27,17 @@ def canonical_field_merge_key(field: str) -> str:
     m = _UNIQ_TAIL_NUM.search(field)
     if not m:
         return field
+    name = field[: m.start()]
+    IDENTIFIER_KEYWORDS = {"名称","姓名","名字","编码","代码","号","号码",
+                           "电话","手机","地址","邮箱","类型","类别","状态",
+                           "备注","说明","性别","年龄","生日","出生日期","日期","时间"
+                           }
+    if any(kw in name for kw in IDENTIFIER_KEYWORDS):
+        return name
     n = int(m.group(1))
     if 1900 <= n <= 2099:
         return field
-    return field[: m.start()]
+    return name
 
 
 def normalize_text(value: object) -> str:
@@ -93,7 +101,8 @@ def find_template_field_row(ws, scan_rows: int = 20) -> int:
     found_rows: List[int] = []
     for r in range(1, min(scan_rows, ws.max_row) + 1):
         vals = [normalize_text(ws.cell(r, c).value) for c in range(1, ws.max_column + 1)]
-        if "客户编号" in vals:
+        all_pk_aliases = PRIMARY_KEY_ALIASES | PRIMARY_KEY_FALLBACK_ALIASES
+        if any(alias in vals for alias in all_pk_aliases):
             found_rows.append(r)
     return max(found_rows) if found_rows else 1
 
@@ -339,6 +348,8 @@ def _text_overlap_score(a: str, b: str) -> float:
 def auto_map(
     template_columns: List[Dict],
     merged_columns: List[Dict],
+    primary_key_cn: str = "客户编号",
+    primary_key_aliases: Optional[set] = None,
 ) -> List[Dict]:
     """
     自动匹配 template 列到 step1 合并后的字段。
@@ -384,8 +395,17 @@ def auto_map(
             "match_method": method,
         }
 
-    # 主键别名映射
-    PRIMARY_KEY_ALIASES = {"客户编号", "customer_id", "CustomerID"}
+    all_pk_aliases = primary_key_aliases if primary_key_aliases is not None else (PRIMARY_KEY_ALIASES | PRIMARY_KEY_FALLBACK_ALIASES)
+
+    # 主键别名映射：从 merged_columns 中找到实际的主键字段
+    actual_pk_field = None
+    for mc in merged_columns:
+        field = mc["field"]
+        if field in all_pk_aliases or any(alias in field for alias in all_pk_aliases):
+            actual_pk_field = field
+            break
+    if not actual_pk_field:
+        actual_pk_field = primary_key_cn
 
     # 同义词映射（template用词 → step1可能出现的用词）
     SYNONYMS = {
@@ -438,9 +458,8 @@ def auto_map(
         field = tc["template_field"]
         norm_path = tc.get("normalized_path", [])
         # 主键特殊处理
-        if field in PRIMARY_KEY_ALIASES:
-            pk_field = "客户编号"
-            mappings.append(_mk(tc, pk_field, "high", "primary_key"))
+        if field in all_pk_aliases:
+            mappings.append(_mk(tc, actual_pk_field, "high", "primary_key"))
             tc["_matched"] = True
             continue
         # 先用 template_field 精确匹配
