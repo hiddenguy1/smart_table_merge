@@ -5,12 +5,10 @@
 """
 
 import asyncio
-import atexit
 import logging
 import os
+import re
 import shutil
-import signal
-import subprocess
 import sys
 import uuid
 from datetime import datetime
@@ -112,26 +110,19 @@ logger = logging.getLogger("uvicorn.error")
 @app.on_event("startup")
 async def startup():
     init_db()
-    _cleanup_expired_tasks(days=7)
+    asyncio.create_task(_async_cleanup_expired_tasks(days=7))
 
 
-# ---------- 进程退出清理 ----------
+# ---------- 请求验证 ----------
 
-def _kill_process_tree():
-    try:
-        pid = os.getpid()
-        if sys.platform == "win32":
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
-                capture_output=True,
-                creationflags=0x08000000,
-            )
-        else:
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
-    except Exception:
-        pass
+_TASK_ID_RE = re.compile(r"^[a-f0-9]{8}$")
 
-atexit.register(_kill_process_tree)
+
+def _validate_task_id(task_id: str) -> Optional[JSONResponse]:
+    """校验 task_id 格式，不符合则返回错误响应。"""
+    if not task_id or not _TASK_ID_RE.match(task_id):
+        return JSONResponse({"error": "无效的任务 ID"}, status_code=400)
+    return None
 
 
 # =====================================================================
@@ -170,6 +161,14 @@ def _cleanup_expired_tasks(days: int = 7) -> int:
         if db_delete_task(task["task_id"]):
             cleaned += 1
     return cleaned
+
+
+async def _async_cleanup_expired_tasks(days: int = 7) -> None:
+    """异步执行过期任务清理，避免阻塞 startup。"""
+    try:
+        await run_in_threadpool(_cleanup_expired_tasks, days)
+    except Exception as exc:
+        logger.warning("Startup cleanup failed: %s", exc)
 
 
 @app.post("/api/process")
@@ -281,6 +280,9 @@ async def api_task_status(
     x_user_id: Optional[str] = Header(None, description="用户标识"),
 ):
     """查询任务处理进度（仅限自己的任务）。"""
+    err = _validate_task_id(task_id)
+    if err:
+        return err
     user_id = _get_user_id(x_user_id)
     if not user_id:
         return JSONResponse({"error": "缺少用户标识，请在请求头中传入 X-User-Id"}, status_code=400)
@@ -316,6 +318,9 @@ async def api_task_download(
     x_user_id: Optional[str] = Header(None, description="用户标识"),
 ):
     """下载处理结果 xlsx 文件（仅限自己的任务）。"""
+    err = _validate_task_id(task_id)
+    if err:
+        return err
     user_id = _get_user_id(x_user_id)
     if not user_id:
         return JSONResponse({"error": "缺少用户标识，请在请求头中传入 X-User-Id"}, status_code=400)
@@ -347,6 +352,10 @@ async def api_task_forward(
     后端读取输出文件，POST multipart/form-data 到分析应用的上传接口，
     返回分析应用的跳转 URL 供前端 window.open。
     """
+    err = _validate_task_id(task_id)
+    if err:
+        return err
+
     if not ANALYSIS_APP_URL:
         return JSONResponse(
             {"error": "未配置分析应用地址，请设置环境变量 ANALYSIS_APP_URL"},
@@ -385,6 +394,12 @@ async def api_task_forward(
         logger.error("转发失败 [%s]: %s", exc.response.status_code, exc.response.text[:500])
         return JSONResponse(
             {"error": f"分析应用返回错误 ({exc.response.status_code})"},
+            status_code=502,
+        )
+    except (ValueError, KeyError) as exc:
+        logger.error("分析应用响应解析失败: %s", exc)
+        return JSONResponse(
+            {"error": f"分析应用返回了非预期格式的响应: {exc}"},
             status_code=502,
         )
     except Exception as exc:
@@ -437,6 +452,9 @@ async def admin_list_tasks(
 @app.get("/admin/task/{task_id}")
 async def admin_task_detail(task_id: str):
     """任务详情。"""
+    err = _validate_task_id(task_id)
+    if err:
+        return err
     task = get_task(task_id)
     if not task:
         return JSONResponse({"error": "任务不存在"}, status_code=404)
@@ -446,6 +464,9 @@ async def admin_task_detail(task_id: str):
 @app.get("/admin/task/{task_id}/download")
 async def admin_task_download(task_id: str):
     """管理员下载任务结果文件。"""
+    err = _validate_task_id(task_id)
+    if err:
+        return err
     task = get_task(task_id)
     if not task:
         return JSONResponse({"error": "任务不存在"}, status_code=404)
@@ -466,6 +487,9 @@ async def admin_task_download(task_id: str):
 @app.delete("/admin/task/{task_id}")
 async def admin_delete_task(task_id: str):
     """删除任务及其文件。"""
+    err = _validate_task_id(task_id)
+    if err:
+        return err
     task = get_task(task_id)
     if not task:
         return JSONResponse({"error": "任务不存在"}, status_code=404)
@@ -511,6 +535,7 @@ async def _run_pipeline(
     template_path: Optional[Path],
 ):
     """后台执行完整的 Step1 → Step2(可选) → Step3 流水线。"""
+    from app.db import close_db
     try:
         update_task(task_id, status="pending", progress=0, message="排队中，等待处理...")
 
@@ -542,7 +567,26 @@ async def _run_pipeline(
                 finished_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             )
 
+    except FileNotFoundError as e:
+        logger.error("任务 %s 文件未找到: %s", task_id, e)
+        update_task(
+            task_id,
+            status="failed",
+            message=f"文件未找到: {e}",
+            error=str(e),
+            finished_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        )
+    except ValueError as e:
+        logger.error("任务 %s 数据校验失败: %s", task_id, e)
+        update_task(
+            task_id,
+            status="failed",
+            message=f"数据校验失败: {e}",
+            error=str(e),
+            finished_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        )
     except Exception as e:
+        logger.error("任务 %s 处理失败: %s", task_id, e, exc_info=True)
         update_task(
             task_id,
             status="failed",
@@ -554,6 +598,7 @@ async def _run_pipeline(
         # 清理上传的数据文件（保留输出文件）
         task_upload_dir = UPLOAD_DIR / task_id
         shutil.rmtree(task_upload_dir, ignore_errors=True)
+        close_db()
 
 
 def _step1_merge(task_id: str, data_files: List[Path]) -> Dict:

@@ -12,6 +12,21 @@ from openpyxl import load_workbook
 logger = logging.getLogger(__name__)
 
 DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# 支持的文本日期格式：
+#   2024年1月31日 / 2024年01月31日 / 2024年1月（无日则补01）
+#   2024/01/31 / 2024/1/31 / 2024.01.31 / 2024.1.31
+#   2024-1-31 (非零填充)
+#   24/01/31 / 24.01.31 (2位年份，视为20xx)
+#   1/31/2024 / 01/31/2024 (美式 M/D/Y)
+DATE_TEXT_PATTERNS = [
+    re.compile(r"^(\d{4})年(\d{1,2})月(\d{1,2})日?$"),
+    re.compile(r"^(\d{4})年(\d{1,2})月$"),
+    re.compile(r"^(\d{4})[/.\-](\d{1,2})[/.\-](\d{1,2})$"),
+    re.compile(r"^(\d{4})[/.\-](\d{1,2})$"),
+]
+# 需要特殊处理的格式（2位年份、美式）
+_DATE_2DIGIT_YEAR = re.compile(r"^(\d{2})[/.\-](\d{1,2})[/.\-](\d{1,2})$")
+_DATE_US_FORMAT = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{4})$")
 YEAR_PATTERN = re.compile(r"(20\d{2})")
 PRIMARY_KEY_CN = "客户编号"
 PRIMARY_KEY_INTERNAL = "customer_id"
@@ -39,11 +54,17 @@ INVALID_CUSTOMER_ID_TEXTS = {
 
 
 def normalize_text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float):
+        import math
+        if math.isnan(value) or math.isinf(value):
+            return ""
     if isinstance(value, datetime):
         value = value.strftime("%Y-%m-%d")
     elif isinstance(value, date):
         value = value.strftime("%Y-%m-%d")
-    text = str(value or "").strip()
+    text = str(value).strip()
     text = re.sub(r"\s+", "", text)
     return text
 
@@ -57,7 +78,18 @@ def as_json_value(value: object) -> object:
 
 
 def is_date_text(value: object) -> bool:
-    return bool(DATE_PATTERN.match(normalize_text(value)))
+    text = normalize_text(value)
+    if not text:
+        return False
+    if DATE_PATTERN.match(text):
+        return True
+    if any(p.match(text) for p in DATE_TEXT_PATTERNS):
+        return True
+    if _DATE_2DIGIT_YEAR.match(text):
+        return True
+    if _DATE_US_FORMAT.match(text):
+        return True
+    return False
 
 
 def normalize_customer_id(value: object) -> str:
@@ -69,11 +101,20 @@ def normalize_customer_id(value: object) -> str:
         if math.isnan(value) or math.isinf(value):
             return ""
         if value == int(value):
-            return str(int(value))
+            int_val = int(value)
+            if abs(value) >= 1e15:
+                logger.debug("主键 '%s' 为大数值浮点数，可能存在精度丢失", int_val)
+            return str(int_val)
         return str(value)
     text = str(value).strip()
     if re.match(r"^\d+\.0$", text):
         text = text[:-2]
+    # 处理科学计数法字符串（如 "3.10101199001E+17"）
+    if re.match(r"^[\d.]+[eE][+\-]?\d+$", text):
+        try:
+            text = str(int(float(text)))
+        except (ValueError, OverflowError):
+            pass
     return text
 
 
@@ -100,7 +141,44 @@ def to_date_text(value: object) -> str:
         return ""
     if isinstance(value, datetime):
         return value.strftime("%Y-%m-%d")
-    return normalize_text(value)
+    text = normalize_text(value)
+    if not text:
+        return ""
+    if DATE_PATTERN.match(text):
+        return text
+    for p in DATE_TEXT_PATTERNS:
+        m = p.match(text)
+        if not m:
+            continue
+        groups = m.groups()
+        year = int(groups[0])
+        month = int(groups[1])
+        day = int(groups[2]) if len(groups) >= 3 else 1
+        try:
+            return date(year, month, day).strftime("%Y-%m-%d")
+        except ValueError:
+            return text
+    # 2位年份: 24/01/31 → 2024-01-31
+    m = _DATE_2DIGIT_YEAR.match(text)
+    if m:
+        year = 2000 + int(m.group(1))
+        month = int(m.group(2))
+        day = int(m.group(3))
+        try:
+            return date(year, month, day).strftime("%Y-%m-%d")
+        except ValueError:
+            return text
+    # 美式格式: 1/31/2024 → 2024-01-31
+    m = _DATE_US_FORMAT.match(text)
+    if m:
+        month = int(m.group(1))
+        day = int(m.group(2))
+        year = int(m.group(3))
+        try:
+            return date(year, month, day).strftime("%Y-%m-%d")
+        except ValueError:
+            return text
+    return text
 
 
 def uniq_name(name: str, used: Dict[str, int]) -> str:
@@ -122,7 +200,11 @@ def canonical_field_merge_key(field: str) -> str:
     m = _UNIQ_TAIL_NUM.search(field)
     if not m:
         return field
-    n = int(m.group(1))
+    n_str = m.group(1)
+    # 带前导零的后缀（如 _001）视为用户自定义编号，不当作去重后缀处理
+    if len(n_str) > 1 and n_str.startswith("0"):
+        return field
+    n = int(n_str)
     if 1900 <= n <= 2099:
         return field
     return field[: m.start()]
@@ -331,12 +413,28 @@ def detect_table_type(path_or_df, key_aliases: Optional[set] = None) -> str:
             customer_col = _find_customer_col(ws, ws.max_row, ws.max_column, key_aliases=key_aliases)
             for r in range(1, min(6, ws.max_row) + 1):
                 date_hits = 0
-                for c in range(1, ws.max_column + 1):
+                c = 1
+                while c <= ws.max_column:
                     if c == customer_col:
+                        c += 1
                         continue
-                    if is_date_text(ws.cell(r, c).value):
-                        date_hits += 1
+                    val = ws.cell(r, c).value
+                    merge_width = 1
+                    # 考虑合并单元格：非主单元格取主单元格的值，宽度计入 date_hits
+                    for rg in ws.merged_cells.ranges:
+                        if rg.min_row <= r <= rg.max_row and rg.min_col <= c <= rg.max_col:
+                            if rg.min_row == r:
+                                val = ws.cell(rg.min_row, rg.min_col).value
+                                merge_width = rg.max_col - rg.min_col + 1
+                            break
+                    if is_date_text(val):
+                        date_hits += merge_width
+                    c += merge_width
                 if date_hits >= 2:
+                    # 排除数据行误判：如果主键列有有效客户编号，说明是数据行而非日期表头行
+                    pk_val = ws.cell(r, customer_col).value
+                    if is_valid_customer_id(pk_val):
+                        continue
                     return "multi"
             return "simple"
         finally:
@@ -352,6 +450,9 @@ def detect_table_type(path_or_df, key_aliases: Optional[set] = None) -> str:
                 if is_date_text(df.iat[r, c]):
                     date_hits += 1
             if date_hits >= 2:
+                pk_val = df.iat[r, customer_col]
+                if is_valid_customer_id(pk_val):
+                    continue
                 return "multi"
         return "simple"
 
@@ -415,6 +516,33 @@ def _build_merged_anchor_map(ws, header_end_row: int) -> Dict[Tuple[int, int], T
     return anchor_map
 
 
+def _build_pk_vertical_merge_map(ws, customer_col: int, data_start_row: int) -> Dict[int, object]:
+    """构建数据区域主键列的纵向合并映射：行号 -> 锚点单元格值。
+
+    处理"同一客户多行明细、主键列合并显示"的常见银行报表格式。
+    """
+    pk_value_by_row: Dict[int, object] = {}
+    for rg in ws.merged_cells.ranges:
+        if rg.min_col != customer_col or rg.max_col != customer_col:
+            continue
+        if rg.max_row < data_start_row:
+            continue
+        anchor_value = ws.cell(rg.min_row, rg.min_col).value
+        if anchor_value is None:
+            continue
+        start = max(rg.min_row, data_start_row)
+        for r in range(start, rg.max_row + 1):
+            pk_value_by_row[r] = anchor_value
+    return pk_value_by_row
+
+
+def _read_pk_cell(ws, row: int, customer_col: int, pk_merge_map: Dict[int, object]) -> object:
+    val = ws.cell(row, customer_col).value
+    if val is None and row in pk_merge_map:
+        return pk_merge_map[row]
+    return val
+
+
 def _get_effective_cell_text(ws, row: int, col: int, anchor_map: Dict[Tuple[int, int], Tuple[int, int]]) -> str:
     anchor = anchor_map.get((row, col))
     if anchor:
@@ -464,7 +592,8 @@ def _collect_header_path_ws(
 
 
 def _normalize_multi_header_path(raw_path: List[str], date_text: str, metric_text: str) -> List[str]:
-    parent_segments = [seg for seg in raw_path if seg and seg != date_text and seg != metric_text]
+    parent_segments = [seg for seg in raw_path
+                       if seg and seg != date_text and seg != metric_text and not is_date_text(seg)]
     path = parent_segments[:]
     if date_text:
         path.append(date_text)
@@ -500,13 +629,16 @@ def parse_multi_table(path: Path, key_aliases: Optional[set] = None) -> Tuple[Di
 
         customer_col = _find_customer_col(ws, ws.max_row, ws.max_column, key_aliases=key_aliases)
 
+        # 提前构建 anchor_map 以正确处理合并单元格的日期检测
+        temp_anchor_map = _build_merged_anchor_map(ws, min(6, ws.max_row))
         date_row = None
         for r in range(1, min(6, ws.max_row) + 1):
             hits = 0
             for c in range(1, ws.max_column + 1):
                 if c == customer_col:
                     continue
-                if is_date_text(ws.cell(r, c).value):
+                val = _get_effective_cell_text(ws, r, c, temp_anchor_map)
+                if is_date_text(val):
                     hits += 1
             if hits >= 2:
                 date_row = r
@@ -524,9 +656,17 @@ def parse_multi_table(path: Path, key_aliases: Optional[set] = None) -> Tuple[Di
         for c in range(1, ws.max_column + 1):
             if c == customer_col:
                 continue
-            date_text = to_date_text(ws.cell(date_row, c).value)
-            metric_text = normalize_text(ws.cell(metric_row, c).value)
+            # 使用 effective cell text 处理合并单元格
+            date_text = to_date_text(_get_effective_cell_text(ws, date_row, c, anchor_map))
+            metric_text = normalize_text(_get_effective_cell_text(ws, metric_row, c, anchor_map))
             if not date_text:
+                # 混合表中无日期的 base 列，保留为 simple 列
+                base_name = metric_text or normalize_text(_get_effective_cell_text(ws, date_row, c, anchor_map))
+                if not base_name:
+                    continue
+                h = uniq_name(base_name, header_used)
+                col_to_header[c] = h
+                raw_header_path_by_col[c] = [base_name]
                 continue
             if not metric_text:
                 metric_text = "指标"
@@ -539,8 +679,9 @@ def parse_multi_table(path: Path, key_aliases: Optional[set] = None) -> Tuple[Di
         merged: Dict[str, Dict[str, object]] = {}
         cell_log: Dict[str, Dict[str, List[Tuple[int, object]]]] = defaultdict(lambda: defaultdict(list))
         dup_warned: set = set()
+        pk_merge_map = _build_pk_vertical_merge_map(ws, customer_col, data_start_row)
         for r in range(data_start_row, ws.max_row + 1):
-            cid_raw = ws.cell(r, customer_col).value
+            cid_raw = _read_pk_cell(ws, r, customer_col, pk_merge_map)
             if not is_valid_customer_id(cid_raw):
                 continue
             cid = normalize_customer_id(cid_raw)
@@ -553,6 +694,7 @@ def parse_multi_table(path: Path, key_aliases: Optional[set] = None) -> Tuple[Di
                 cell_log[cid][h].append((r, v))
                 row[h] = v
         _resolve_intra_file_cell_conflicts(merged, cell_log)
+        cell_log.clear()
 
         schema_columns = []
         for c, h in col_to_header.items():
@@ -599,13 +741,15 @@ def parse_simple_table(path: Path, key_aliases: Optional[set] = None) -> Tuple[D
             raw_header_path = _collect_header_path_ws(ws, c, header_start_row, header_row, anchor_map)
             base = raw_header_path[-1] if raw_header_path else (headers[c - 1] if headers[c - 1] else f"col_{c}")
             col_to_header[c] = uniq_name(base, header_used)
-            raw_header_path_by_col[c] = _normalize_base_header_path(raw_header_path, col_to_header[c])
+            # header_path 使用原始指标名，不应包含去重后缀（如 _2）
+            raw_header_path_by_col[c] = _normalize_base_header_path(raw_header_path, base)
 
         merged: Dict[str, Dict[str, object]] = {}
         cell_log: Dict[str, Dict[str, List[Tuple[int, object]]]] = defaultdict(lambda: defaultdict(list))
         dup_warned: set = set()
+        pk_merge_map = _build_pk_vertical_merge_map(ws, customer_col, header_row + 1)
         for r in range(header_row + 1, ws.max_row + 1):
-            cid_raw = ws.cell(r, customer_col).value
+            cid_raw = _read_pk_cell(ws, r, customer_col, pk_merge_map)
             if not is_valid_customer_id(cid_raw):
                 continue
             cid = normalize_customer_id(cid_raw)
@@ -618,6 +762,7 @@ def parse_simple_table(path: Path, key_aliases: Optional[set] = None) -> Tuple[D
                 cell_log[cid][h].append((r, v))
                 row[h] = v
         _resolve_intra_file_cell_conflicts(merged, cell_log)
+        cell_log.clear()
 
         schema_columns = []
         for c, h in col_to_header.items():
@@ -732,7 +877,13 @@ def build_column_map(
     source_headers: Dict[str, List[str]],
     table_schemas: Optional[List[Dict[str, object]]] = None,
 ) -> List[Dict[str, object]]:
-    merged_headers = sorted({h for row in rows for h in row.keys() if h != PRIMARY_KEY_INTERNAL})
+    all_fields = {h for row in rows for h in row.keys() if h != PRIMARY_KEY_INTERNAL}
+    # 按 source_headers 中的首次出现顺序保留字段，而非字母序
+    merged_headers: List[str] = []
+    for file_name, headers in source_headers.items():
+        for h in headers:
+            if h in all_fields and h not in merged_headers:
+                merged_headers.append(h)
     header_sources: Dict[str, List[str]] = {}
     for file_name, headers in source_headers.items():
         for h in headers:
@@ -851,7 +1002,7 @@ def merge_n_tables_fast(
         wb = load_workbook(file, data_only=True)
         ws = wb.active
 
-        t = detect_table_type(df, pk_aliases)
+        t = detect_table_type(file, pk_aliases)
 
         if t == "multi":
             part_rows, part_headers, schema = _parse_multi_from_df(df, ws=ws, key_aliases=pk_aliases)
@@ -930,16 +1081,41 @@ def _parse_multi_from_df(
     customer_col = _find_customer_col(df, len(df) - 1, len(df.columns) - 1, is_df=True, key_aliases=key_aliases)
 
     date_row = None
-    for r in range(min(6, len(df))):
-        hits = 0
-        for c in range(len(df.columns)):
-            if c == customer_col:
-                continue
-            if is_date_text(df.iat[r, c]):
-                hits += 1
-        if hits >= 2:
-            date_row = r
-            break
+    if ws is not None:
+        # 使用 openpyxl ws 进行合并单元格感知的日期检测
+        ws_customer_col = customer_col + 1
+        for r in range(1, min(6, ws.max_row) + 1):
+            date_hits = 0
+            c = 1
+            while c <= ws.max_column:
+                if c == ws_customer_col:
+                    c += 1
+                    continue
+                val = ws.cell(r, c).value
+                merge_width = 1
+                for rg in ws.merged_cells.ranges:
+                    if rg.min_row <= r <= rg.max_row and rg.min_col <= c <= rg.max_col:
+                        if rg.min_row == r:
+                            val = ws.cell(rg.min_row, rg.min_col).value
+                            merge_width = rg.max_col - rg.min_col + 1
+                        break
+                if is_date_text(val):
+                    date_hits += merge_width
+                c += merge_width
+            if date_hits >= 2:
+                date_row = r - 1  # 转回 0-based
+                break
+    if date_row is None:
+        for r in range(min(6, len(df))):
+            hits = 0
+            for c in range(len(df.columns)):
+                if c == customer_col:
+                    continue
+                if is_date_text(df.iat[r, c]):
+                    hits += 1
+            if hits >= 2:
+                date_row = r
+                break
     if date_row is None:
         date_row = 1
     metric_row = min(date_row + 1, len(df) - 1)
@@ -957,9 +1133,26 @@ def _parse_multi_from_df(
     for c in range(len(df.columns)):
         if c == customer_col:
             continue
-        date_text = to_date_text(df.iat[date_row, c])
-        metric_text = normalize_text(df.iat[metric_row, c])
+        # 优先使用 ws 的合并单元格感知读取
+        if ws is not None and anchor_map:
+            date_text = to_date_text(_get_effective_cell_text(ws, date_row + 1, c + 1, anchor_map))
+            metric_text = normalize_text(_get_effective_cell_text(ws, metric_row + 1, c + 1, anchor_map))
+        else:
+            date_text = to_date_text(df.iat[date_row, c])
+            metric_text = normalize_text(df.iat[metric_row, c])
         if not date_text:
+            # 混合表中无日期的 base 列（如"客户名称"、"客户类型"），保留为 simple 列
+            base_name = metric_text
+            if not base_name:
+                if ws is not None and anchor_map:
+                    base_name = normalize_text(_get_effective_cell_text(ws, date_row + 1, c + 1, anchor_map))
+                else:
+                    base_name = normalize_text(df.iat[date_row, c])
+            if not base_name:
+                continue
+            h = uniq_name(base_name, header_used)
+            col_to_header[c] = h
+            raw_header_path_by_col[c] = [base_name]
             continue
         if not metric_text:
             metric_text = "指标"
@@ -974,8 +1167,18 @@ def _parse_multi_from_df(
     merged: Dict[str, Dict[str, object]] = {}
     cell_log: Dict[str, Dict[str, List[Tuple[int, object]]]] = defaultdict(lambda: defaultdict(list))
     dup_warned: set = set()
+    pk_merge_map: Dict[int, object] = {}
+    if ws is not None:
+        pk_merge_map = _build_pk_vertical_merge_map(ws, customer_col + 1, data_start + 1)
     for r in range(data_start, len(df)):
         cid_raw = df.iat[r, customer_col]
+        if not is_valid_customer_id(cid_raw):
+            # 尝试从 ws 合并单元格映射获取主键
+            excel_row = r + 1
+            if excel_row in pk_merge_map:
+                cid_raw = pk_merge_map[excel_row]
+            else:
+                continue
         if not is_valid_customer_id(cid_raw):
             continue
         cid = normalize_customer_id(cid_raw)
@@ -991,6 +1194,7 @@ def _parse_multi_from_df(
             cell_log[cid][h].append((excel_row, val))
             row[h] = val
     _resolve_intra_file_cell_conflicts(merged, cell_log)
+    cell_log.clear()
 
     schema_columns = []
     for c, h in col_to_header.items():
@@ -1033,13 +1237,25 @@ def _parse_simple_from_df(
             raw_header_path = _collect_header_path_ws(ws, c + 1, header_start_row, header_row + 1, anchor_map)
         base = raw_header_path[-1] if raw_header_path else (headers[c] if headers[c] else f"col_{c}")
         col_to_header[c] = uniq_name(base, header_used)
-        raw_header_path_by_col[c] = _normalize_base_header_path(raw_header_path, col_to_header[c])
+        raw_header_path_by_col[c] = _normalize_base_header_path(raw_header_path, base)
 
     merged: Dict[str, Dict[str, object]] = {}
     cell_log: Dict[str, Dict[str, List[Tuple[int, object]]]] = defaultdict(lambda: defaultdict(list))
     dup_warned: set = set()
+    merged: Dict[str, Dict[str, object]] = {}
+    cell_log: Dict[str, Dict[str, List[Tuple[int, object]]]] = defaultdict(lambda: defaultdict(list))
+    dup_warned: set = set()
+    pk_merge_map: Dict[int, object] = {}
+    if ws is not None:
+        pk_merge_map = _build_pk_vertical_merge_map(ws, customer_col + 1, header_row + 2)
     for r in range(header_row + 1, len(df)):
         cid_raw = df.iat[r, customer_col]
+        if not is_valid_customer_id(cid_raw):
+            excel_row = r + 1
+            if excel_row in pk_merge_map:
+                cid_raw = pk_merge_map[excel_row]
+            else:
+                continue
         if not is_valid_customer_id(cid_raw):
             continue
         cid = normalize_customer_id(cid_raw)
@@ -1055,6 +1271,7 @@ def _parse_simple_from_df(
             cell_log[cid][h].append((excel_row, val))
             row[h] = val
     _resolve_intra_file_cell_conflicts(merged, cell_log)
+    cell_log.clear()
 
     schema_columns = []
     for c, h in col_to_header.items():

@@ -66,6 +66,10 @@
 
   @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .5; } }
   .animate-pulse { animation: pulse 1.5s ease-in-out infinite; }
+  .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid #fff; border-top-color: transparent; border-radius: 50%; animation: spin .6s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .toast { position: fixed; bottom: 20px; right: 20px; background: var(--text); color: #fff; padding: 12px 20px; border-radius: 8px; font-size: 13px; z-index: 200; box-shadow: 0 4px 12px rgba(0,0,0,.15); animation: slideIn .3s ease; }
+  @keyframes slideIn { from { transform: translateY(20px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
 </style>
 </head>
 <body>
@@ -95,9 +99,16 @@
       <option value="done">已完成</option>
       <option value="failed">失败</option>
     </select>
-    <input id="filterUser" type="text" placeholder="按用户筛选" onchange="loadTasks()" style="width:140px">
+    <input id="filterUser" type="text" placeholder="按用户筛选" onkeydown="if(event.key==='Enter')loadTasks()" onchange="loadTasks()" style="width:140px">
+    <select id="pageSize" onchange="page=1;loadTasks()" title="每页条数">
+      <option value="20">20 条/页</option>
+      <option value="30" selected>30 条/页</option>
+      <option value="50">50 条/页</option>
+      <option value="100">100 条/页</option>
+    </select>
     <button class="btn btn-outline" onclick="loadTasks()">刷新</button>
     <button class="btn btn-danger" onclick="cleanupTasks()">清理过期任务（7天）</button>
+    <span id="loadingIndicator" style="margin-left:auto;color:var(--muted);font-size:12px;display:none"><span class="spinner" style="width:12px;height:12px;border-color:var(--muted);border-top-color:transparent"></span> 加载中...</span>
   </div>
 
   <!-- Task List -->
@@ -129,40 +140,51 @@
 
 <script>
 let page = 1;
-const size = 30;
+
+function getPageSize() {
+  return parseInt(document.getElementById('pageSize').value, 10) || 30;
+}
 
 async function loadStats() {
   try {
     const resp = await fetch('/admin/stats');
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
     const s = await resp.json();
-    document.getElementById('statTotal').textContent = s.total;
-    document.getElementById('statDone').textContent = s.done;
-    document.getElementById('statFailed').textContent = s.failed;
-    document.getElementById('statProcessing').textContent = s.processing;
-    document.getElementById('statPending').textContent = s.pending;
-    document.getElementById('statRate').textContent = (s.success_rate * 100).toFixed(1) + '%';
-  } catch(e) {}
+    document.getElementById('statTotal').textContent = s.total ?? '-';
+    document.getElementById('statDone').textContent = s.done ?? '-';
+    document.getElementById('statFailed').textContent = s.failed ?? '-';
+    document.getElementById('statProcessing').textContent = s.processing ?? '-';
+    document.getElementById('statPending').textContent = s.pending ?? '-';
+    document.getElementById('statRate').textContent = (s.success_rate != null ? (s.success_rate * 100).toFixed(1) : '-') + '%';
+  } catch(e) {
+    console.error('加载统计数据失败:', e);
+  }
 }
 
 async function loadTasks() {
   const status = document.getElementById('filterStatus').value;
   const userId = (document.getElementById('filterUser').value || '').trim();
+  const size = getPageSize();
   const params = new URLSearchParams({ page, size });
   if (status) params.set('status', status);
   if (userId) params.set('user_id', userId);
 
+  const loading = document.getElementById('loadingIndicator');
+  loading.style.display = 'inline-flex';
+
   try {
     const resp = await fetch('/admin/tasks?' + params);
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
     const data = await resp.json();
 
-    document.getElementById('curPage').textContent = data.page;
-    document.getElementById('totalPages').textContent = data.total_pages;
-    document.getElementById('totalItems').textContent = data.total;
+    document.getElementById('curPage').textContent = data.page ?? page;
+    document.getElementById('totalPages').textContent = data.total_pages ?? 1;
+    document.getElementById('totalItems').textContent = data.total ?? 0;
 
     const tbody = document.getElementById('taskBody');
     const empty = document.getElementById('emptyMsg');
 
-    if (!data.items.length) {
+    if (!data.items || !data.items.length) {
       tbody.innerHTML = '';
       empty.style.display = 'block';
       return;
@@ -188,48 +210,71 @@ async function loadTasks() {
         <td>${t.column_count ?? '-'}</td>
         <td>${mapping}</td>
         <td>
-          <button class="btn btn-outline" onclick="viewDetail('${t.task_id}')">详情</button>
-          ${t.status==='done'?`<button class="btn btn-outline" onclick="downloadTask('${t.task_id}')">下载</button>`:''}
-          <button class="btn btn-danger" onclick="deleteTask('${t.task_id}')">删除</button>
+          <button class="btn btn-outline" onclick="viewDetail('${esc(t.task_id)}')">详情</button>
+          ${t.status==='done'?`<button class="btn btn-outline" onclick="downloadTask('${esc(t.task_id)}')">下载</button>`:''}
+          <button class="btn btn-danger" onclick="deleteTask('${esc(t.task_id)}')">删除</button>
         </td>
       </tr>`;
     }).join('');
   } catch(e) {
-    console.error(e);
+    console.error('加载任务列表失败:', e);
+    showToast('加载失败: ' + e.message);
+  } finally {
+    loading.style.display = 'none';
   }
 }
 
 async function viewDetail(taskId) {
-  const resp = await fetch(`/admin/task/${taskId}`);
-  const t = await resp.json();
-  if (t.error) { alert(t.error); return; }
+  try {
+    const resp = await fetch(`/admin/task/${taskId}`);
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const t = await resp.json();
+    if (t.error) { showToast(t.error); return; }
 
-  const rows = [
-    ['任务ID', t.task_id],
-    ['用户', t.user_id || '-'],
-    ['状态', t.status],
-    ['进度', t.progress + '%'],
-    ['消息', t.message],
-    ['创建时间', t.created_at],
-    ['完成时间', t.finished_at || '-'],
-    ['源文件', (t.source_files || []).join(', ')],
-    ['模板文件', t.template_file || '无'],
-    ['客户数', t.customer_count ?? '-'],
-    ['字段数', t.column_count ?? '-'],
-    ['映射', t.matched_count != null ? `${t.matched_count}/${t.total_mapping}` : '-'],
-    ['输出路径', t.output_path || '-'],
-    ['错误', t.error || '-'],
-  ];
+    const rows = [
+      ['任务ID', t.task_id],
+      ['用户', t.user_id || '-'],
+      ['状态', t.status],
+      ['进度', t.progress + '%'],
+      ['消息', t.message],
+      ['创建时间', t.created_at],
+      ['完成时间', t.finished_at || '-'],
+      ['源文件', (t.source_files || []).join(', ')],
+      ['模板文件', t.template_file || '无'],
+      ['客户数', t.customer_count ?? '-'],
+      ['字段数', t.column_count ?? '-'],
+      ['映射', t.matched_count != null ? `${t.matched_count}/${t.total_mapping}` : '-'],
+      ['输出路径', t.output_path || '-'],
+      ['错误', t.error || '-'],
+    ];
 
-  document.getElementById('detailContent').innerHTML = rows.map(([l, v]) =>
-    `<div class="detail-row"><div class="dl">${esc(l)}</div><div class="dd">${esc(String(v))}</div></div>`
-  ).join('');
+    document.getElementById('detailContent').innerHTML = rows.map(([l, v]) =>
+      `<div class="detail-row"><div class="dl">${esc(l)}</div><div class="dd">${esc(String(v))}</div></div>`
+    ).join('');
 
-  document.getElementById('modalOverlay').classList.add('show');
+    document.getElementById('modalOverlay').classList.add('show');
+  } catch (e) {
+    showToast('加载详情失败: ' + e.message);
+  }
 }
 
 function closeModal() {
   document.getElementById('modalOverlay').classList.remove('show');
+}
+
+// Close modal with Escape key
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeModal();
+});
+
+function showToast(msg, duration = 3000) {
+  const existing = document.querySelector('.toast');
+  if (existing) existing.remove();
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.textContent = msg;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), duration);
 }
 
 function downloadTask(taskId) {
@@ -238,24 +283,36 @@ function downloadTask(taskId) {
 
 async function deleteTask(taskId) {
   if (!confirm(`确认删除任务 ${taskId}？`)) return;
-  await fetch(`/admin/task/${taskId}`, { method: 'DELETE' });
-  loadStats();
-  loadTasks();
+  try {
+    const resp = await fetch(`/admin/task/${taskId}`, { method: 'DELETE' });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const data = await resp.json();
+    showToast(data.message || '删除成功');
+    loadStats();
+    loadTasks();
+  } catch (e) {
+    showToast('删除失败: ' + e.message);
+  }
 }
 
 async function cleanupTasks() {
   if (!confirm('确认清理 7 天前的已完成/失败任务及结果文件？')) return;
-  const resp = await fetch('/admin/cleanup', { method: 'POST' });
-  const data = await resp.json();
-  alert(data.message || '完成');
-  loadStats();
-  loadTasks();
+  try {
+    const resp = await fetch('/admin/cleanup', { method: 'POST' });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const data = await resp.json();
+    showToast(data.message || `已清理 ${data.cleaned || 0} 条任务`);
+    loadStats();
+    loadTasks();
+  } catch (e) {
+    showToast('清理失败: ' + e.message);
+  }
 }
 
 function prevPage() { if (page > 1) { page--; loadTasks(); } }
 function nextPage() { page++; loadTasks(); }
 
-function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML.replace(/'/g, '&#39;'); }
 
 // init
 loadStats();

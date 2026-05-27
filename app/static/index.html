@@ -126,6 +126,24 @@
     <p id="resultPlaceholder" style="color:var(--muted);font-size:13px">等待处理完成...</p>
   </div>
 
+  <!-- My Tasks -->
+  <div class="step" id="myTasksStep" style="display:none">
+    <div class="step-header">
+      <div class="step-title">我的任务</div>
+      <button class="btn btn-outline" onclick="loadMyTasks()" style="margin-left:auto;font-size:12px;padding:4px 12px">刷新</button>
+    </div>
+    <div id="myTasksLoading" style="text-align:center;color:var(--muted);padding:20px;font-size:13px">加载中...</div>
+    <div id="myTasksEmpty" style="text-align:center;color:var(--muted);padding:20px;font-size:13px;display:none">暂无任务</div>
+    <div class="table-wrap" id="myTasksTableWrap" style="display:none">
+      <table id="myTasksTable" style="width:100%;border-collapse:collapse;font-size:13px">
+        <thead>
+          <tr style="background:#f8fafc"><th style="padding:8px 10px;text-align:left;font-weight:600;border-bottom:2px solid var(--border)">任务ID</th><th style="padding:8px 10px;text-align:left;font-weight:600;border-bottom:2px solid var(--border)">创建时间</th><th style="padding:8px 10px;text-align:left;font-weight:600;border-bottom:2px solid var(--border)">状态</th><th style="padding:8px 10px;text-align:left;font-weight:600;border-bottom:2px solid var(--border)">进度</th><th style="padding:8px 10px;text-align:left;font-weight:600;border-bottom:2px solid var(--border)">结果</th><th style="padding:8px 10px;text-align:left;font-weight:600;border-bottom:2px solid var(--border)">操作</th></tr>
+        </thead>
+        <tbody id="myTasksBody"></tbody>
+      </table>
+    </div>
+  </div>
+
   <div class="code-hint">
     <strong>开发提示：</strong>此页面仅为接口调用示例。完整 API 文档见 <code>API_DOC.md</code>，
     Swagger 文档访问 <code>/docs</code>。<br>
@@ -158,12 +176,35 @@ dataZone.addEventListener('dragleave', () => dataZone.classList.remove('dragover
 dataZone.addEventListener('drop', e => { e.preventDefault(); dataZone.classList.remove('dragover'); addDataFiles(e.dataTransfer.files); });
 dataInput.addEventListener('change', () => { addDataFiles(dataInput.files); dataInput.value = ''; });
 
+const MAX_FILE_SIZE = 30 * 1024 * 1024; // 30MB
+const MAX_TOTAL_SIZE = 200 * 1024 * 1024; // 200MB
+const MAX_FILES = 20;
+
 function addDataFiles(fileList) {
+  let oversizedFiles = [];
   for (const f of fileList) {
     const lower = f.name.toLowerCase();
     if (!(lower.endsWith('.xlsx') || lower.endsWith('.xls'))) continue;
     if (f.name.startsWith('~$')) continue;
+    if (f.size > MAX_FILE_SIZE) { oversizedFiles.push(f.name); continue; }
     if (!dataFiles.find(d => d.name === f.name)) dataFiles.push(f);
+  }
+  if (dataFiles.length > MAX_FILES) {
+    showError(`数据文件最多允许 ${MAX_FILES} 个，已自动保留前 ${MAX_FILES} 个`);
+    dataFiles = dataFiles.slice(0, MAX_FILES);
+  }
+  const totalSize = dataFiles.reduce((sum, f) => sum + f.size, 0) + (templateFile ? templateFile.size : 0);
+  if (totalSize > MAX_TOTAL_SIZE) {
+    showError(`总文件大小超过 ${(MAX_TOTAL_SIZE/1024/1024).toFixed(0)}MB 限制，请减少文件数量`);
+    // Remove last added files until under limit
+    while (dataFiles.length > 0) {
+      const currentTotal = dataFiles.reduce((sum, f) => sum + f.size, 0) + (templateFile ? templateFile.size : 0);
+      if (currentTotal <= MAX_TOTAL_SIZE) break;
+      dataFiles.pop();
+    }
+  }
+  if (oversizedFiles.length > 0) {
+    showError(`以下文件超过 30MB 限制，已跳过: ${oversizedFiles.join(', ')}`);
   }
   renderDataTags();
 }
@@ -182,10 +223,18 @@ function renderDataTags() {
 }
 
 // --- 模板文件 ---
+const MAX_TEMPLATE_SIZE = 10 * 1024 * 1024; // 10MB
+
 tplInput.addEventListener('change', () => {
   if (tplInput.files.length) {
-    templateFile = tplInput.files[0];
-    document.getElementById('tplName').textContent = templateFile.name;
+    const f = tplInput.files[0];
+    if (f.size > MAX_TEMPLATE_SIZE) {
+      showError(`模板文件超过 10MB 限制: ${f.name}`);
+      tplInput.value = '';
+      return;
+    }
+    templateFile = f;
+    document.getElementById('tplName').textContent = f.name;
   }
   tplInput.value = '';
 });
@@ -220,11 +269,24 @@ async function startProcess() {
 }
 
 // --- 轮询状态 ---
+let pollErrorCount = 0;
+const MAX_POLL_ERRORS = 15;
+
 function pollStatus() {
   if (pollTimer) clearInterval(pollTimer);
+  pollErrorCount = 0;
   pollTimer = setInterval(async () => {
     try {
       const resp = await fetch(`/api/task/${taskId}/status`, { headers: getHeaders() });
+      if (!resp.ok) {
+        pollErrorCount++;
+        if (pollErrorCount >= MAX_POLL_ERRORS) {
+          clearInterval(pollTimer); pollTimer = null;
+          onFail('网络异常，轮询已中断，请刷新页面查看结果');
+        }
+        return;
+      }
+      pollErrorCount = 0;
       const data = await resp.json();
 
       updateProgress(data.progress, data.message);
@@ -239,7 +301,11 @@ function pollStatus() {
         onFail(data.error || data.message);
       }
     } catch (e) {
-      // 网络错误时继续重试
+      pollErrorCount++;
+      if (pollErrorCount >= MAX_POLL_ERRORS) {
+        clearInterval(pollTimer); pollTimer = null;
+        onFail('网络异常，轮询已中断，请刷新页面查看结果');
+      }
     }
   }, 800);
 }
@@ -267,6 +333,9 @@ function onDone(data) {
   document.getElementById('resultPlaceholder').style.display = 'none';
   document.getElementById('stepNum3').classList.add('done');
   document.getElementById('stepNum3').textContent = '✓';
+
+  // Refresh my tasks list
+  if (getUserId()) loadMyTasks();
 }
 
 function onFail(msg) {
@@ -332,9 +401,16 @@ function showProgress() {
   document.getElementById('progressBar').className = 'progress-bar';
   document.getElementById('progressBar').style.width = '0%';
 }
+function getStageInfo(pct) {
+  if (pct <= 40) return 'Step 1: 合并数据表';
+  if (pct <= 70) return 'Step 2: 解析模板 + 字段映射';
+  return 'Step 3: 生成 Excel 文件';
+}
+
 function updateProgress(pct, msg) {
   document.getElementById('progressBar').style.width = pct + '%';
-  document.getElementById('progressText').textContent = `${pct}% — ${msg}`;
+  const stage = getStageInfo(pct);
+  document.getElementById('progressText').textContent = `${pct}% — ${stage} — ${msg}`;
 }
 function showError(msg) {
   const el = document.getElementById('errorBox');
@@ -344,10 +420,84 @@ function showError(msg) {
 function hideError() {
   document.getElementById('errorBox').classList.remove('show');
 }
+
+// --- My Tasks ---
+async function loadMyTasks() {
+  const uid = getUserId();
+  if (!uid) return;
+  document.getElementById('myTasksStep').style.display = 'block';
+  document.getElementById('myTasksLoading').style.display = 'block';
+  document.getElementById('myTasksEmpty').style.display = 'none';
+  document.getElementById('myTasksTableWrap').style.display = 'none';
+  try {
+    const resp = await fetch('/api/tasks?size=20', { headers: getHeaders() });
+    if (!resp.ok) {
+      const err = await resp.json();
+      console.error('加载任务列表失败:', err.error);
+      document.getElementById('myTasksLoading').style.display = 'none';
+      return;
+    }
+    const data = await resp.json();
+    document.getElementById('myTasksLoading').style.display = 'none';
+    if (!data.items || data.items.length === 0) {
+      document.getElementById('myTasksEmpty').style.display = 'block';
+      return;
+    }
+    const tbody = document.getElementById('myTasksBody');
+    const statusMap = {pending:'等待中', processing:'处理中', done:'已完成', failed:'失败'};
+    const statusClass = {pending:'tag-pending', processing:'tag-processing', done:'tag-done', failed:'tag-failed'};
+    tbody.innerHTML = data.items.map(t => {
+      const stLabel = statusMap[t.status] || t.status;
+      const stCls = statusClass[t.status] || '';
+      let resultInfo = '-';
+      if (t.status === 'done') {
+        resultInfo = `${t.customer_count ?? '-'} 客户 / ${t.column_count ?? '-'} 字段`;
+      }
+      let actions = '';
+      if (t.status === 'done') {
+        actions = `<button class="btn btn-outline" onclick="downloadByTaskId('${esc(t.task_id)}')" style="padding:4px 10px;font-size:12px">下载</button>`;
+      }
+      return `<tr style="border-bottom:1px solid var(--border)">
+        <td style="padding:8px 10px;font-family:monospace;font-size:12px">${esc(t.task_id.substring(0, 8))}...</td>
+        <td style="padding:8px 10px;color:var(--muted);font-size:12px">${esc(t.created_at || '-')}</td>
+        <td style="padding:8px 10px"><span class="tag ${stCls}">${stLabel}</span>${t.status==='processing'?' <span style="color:var(--accent);font-size:11px">'+t.progress+'%</span>':''}</td>
+        <td style="padding:8px 10px;font-size:12px">${t.progress ?? '-'}%</td>
+        <td style="padding:8px 10px;font-size:12px">${resultInfo}</td>
+        <td style="padding:8px 10px">${actions}</td>
+      </tr>`;
+    }).join('');
+    document.getElementById('myTasksTableWrap').style.display = 'block';
+  } catch (e) {
+    console.error('加载任务列表失败:', e);
+    document.getElementById('myTasksLoading').style.display = 'none';
+  }
+}
+
+async function downloadByTaskId(id) {
+  try {
+    const resp = await fetch(`/api/task/${id}/download`, { headers: getHeaders() });
+    if (!resp.ok) { const err = await resp.json(); showError(err.error || '下载失败'); return; }
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `result_${id}.xlsx`;
+    a.click();
+    URL.revokeObjectURL(url);
+  } catch (e) { showError('下载失败: ' + e.message); }
+}
+
+// Also load tasks when user ID is entered
+let lastUserId = '';
+document.getElementById('userIdInput').addEventListener('blur', () => {
+  const uid = getUserId();
+  if (uid && uid !== lastUserId) { lastUserId = uid; loadMyTasks(); }
+});
+
 function esc(s) {
   const d = document.createElement('div');
   d.textContent = s;
-  return d.innerHTML;
+  return d.innerHTML.replace(/'/g, '&#39;');
 }
 </script>
 </body>

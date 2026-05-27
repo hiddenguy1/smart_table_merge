@@ -24,9 +24,21 @@ def _get_conn() -> sqlite3.Connection:
         conn = sqlite3.connect(str(DB_PATH), timeout=30)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA wal_autocheckpoint=1000")
         conn.row_factory = sqlite3.Row
         _local.conn = conn
     return conn
+
+
+def close_db() -> None:
+    """关闭当前线程的 SQLite 连接，用于资源清理。"""
+    conn = getattr(_local, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        _local.conn = None
 
 
 @contextmanager
@@ -68,6 +80,12 @@ def init_db():
             conn.execute("ALTER TABLE tasks ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
         except sqlite3.OperationalError:
             pass
+
+        # 性能索引
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_user_id ON tasks(user_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks(created_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status_created ON tasks(status, created_at)")
 
 
 # ---------- CRUD ----------
@@ -170,17 +188,23 @@ def delete_task(task_id: str) -> bool:
 
 def get_stats() -> Dict[str, Any]:
     with get_db() as conn:
-        total = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
-        done = conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'done'").fetchone()[0]
-        failed = conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'failed'").fetchone()[0]
-        processing = conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'processing'").fetchone()[0]
-        pending = conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'pending'").fetchone()[0]
+        row = conn.execute("""
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done,
+                SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+                SUM(CASE WHEN status = 'processing' THEN 1 ELSE 0 END) AS processing,
+                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending
+            FROM tasks
+        """).fetchone()
+    total = row["total"] or 0
+    done = row["done"] or 0
     return {
         "total": total,
         "done": done,
-        "failed": failed,
-        "processing": processing,
-        "pending": pending,
+        "failed": row["failed"] or 0,
+        "processing": row["processing"] or 0,
+        "pending": row["pending"] or 0,
         "success_rate": round(done / total, 4) if total else 0,
     }
 

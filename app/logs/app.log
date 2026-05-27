@@ -14,3 +14,37 @@
 2026-05-15 15:44:36,097 INFO uvicorn.error: Application shutdown complete.
 2026-05-15 15:44:36,099 INFO uvicorn.error: Finished server process [87364]
 2026-05-15 15:44:36,099 INFO uvicorn.error: Finished server process [87364]
+2026-05-22 14:42:44,344 INFO uvicorn.error: Started server process [83230]
+2026-05-22 14:42:44,344 INFO uvicorn.error: Started server process [83230]
+2026-05-22 14:42:44,344 INFO uvicorn.error: Waiting for application startup.
+2026-05-22 14:42:44,344 INFO uvicorn.error: Waiting for application startup.
+2026-05-22 14:42:44,349 INFO uvicorn.error: Application startup complete.
+2026-05-22 14:42:44,349 INFO uvicorn.error: Application startup complete.
+2026-05-22 14:42:44,349 ERROR uvicorn.error: [Errno 48] error while attempting to bind on address ('127.0.0.1', 8765): address already in use
+2026-05-22 14:42:44,349 ERROR uvicorn.error: [Errno 48] error while attempting to bind on address ('127.0.0.1', 8765): address already in use
+2026-05-22 14:42:44,349 INFO uvicorn.error: Waiting for application shutdown.
+2026-05-22 14:42:44,349 INFO uvicorn.error: Waiting for application shutdown.
+2026-05-22 14:42:44,349 INFO uvicorn.error: Application shutdown complete.
+2026-05-22 14:42:44,349 INFO uvicorn.error: Application shutdown complete.
+2026-05-22 14:43:17,934 INFO uvicorn.error: Started server process [83290]
+2026-05-22 14:43:17,934 INFO uvicorn.error: Started server process [83290]
+2026-05-22 14:43:17,934 INFO uvicorn.error: Waiting for application startup.
+2026-05-22 14:43:17,934 INFO uvicorn.error: Waiting for application startup.
+2026-05-22 14:43:17,938 INFO uvicorn.error: Application startup complete.
+2026-05-22 14:43:17,938 INFO uvicorn.error: Application startup complete.
+2026-05-22 14:43:17,939 INFO uvicorn.error: Uvicorn running on http://127.0.0.1:8766 (Press CTRL+C to quit)
+2026-05-22 14:43:17,939 INFO uvicorn.error: Uvicorn running on http://127.0.0.1:8766 (Press CTRL+C to quit)
+2026-05-22 14:43:21,741 INFO uvicorn.access: 127.0.0.1:50849 - "GET / HTTP/1.1" 200
+2026-05-22 14:43:27,155 INFO uvicorn.access: 127.0.0.1:50850 - "POST /api/process HTTP/1.1" 400
+2026-05-22 14:43:29,783 INFO uvicorn.access: 127.0.0.1:50851 - "POST /api/process HTTP/1.1" 200
+2026-05-22 14:43:37,709 INFO uvicorn.access: 127.0.0.1:50854 - "GET /api/task/e61a5816/status HTTP/1.1" 200
+2026-05-22 14:43:37,750 INFO uvicorn.access: 127.0.0.1:50855 - "POST /api/process HTTP/1.1" 400
+2026-05-22 14:43:37,918 INFO uvicorn.access: 127.0.0.1:50856 - "GET /admin/stats HTTP/1.1" 200
+2026-05-22 14:43:42,714 INFO uvicorn.error: Shutting down
+2026-05-22 14:43:42,714 INFO uvicorn.error: Shutting down
+2026-05-22 14:43:42,816 INFO uvicorn.error: Waiting for application shutdown.
+2026-05-22 14:43:42,816 INFO uvicorn.error: Waiting for application shutdown.
+2026-05-22 14:43:42,816 INFO uvicorn.error: Application shutdown complete.
+2026-05-22 14:43:42,816 INFO uvicorn.error: Application shutdown complete.
+2026-05-22 14:43:42,816 INFO uvicorn.error: Finished server process [83290]
+2026-05-22 14:43:42,816 INFO uvicorn.error: Finished server process [83290]

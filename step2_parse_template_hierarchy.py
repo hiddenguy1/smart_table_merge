@@ -1,12 +1,16 @@
 import argparse
 import json
+import logging
 import re
 from datetime import date, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
+
+logger = logging.getLogger(__name__)
 
 
 DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -34,7 +38,11 @@ def canonical_field_merge_key(field: str) -> str:
                            }
     if any(kw in name for kw in IDENTIFIER_KEYWORDS):
         return name
-    n = int(m.group(1))
+    n_str = m.group(1)
+    # 带前导零的后缀（如 _001）视为用户自定义编号，不当作去重后缀处理
+    if len(n_str) > 1 and n_str.startswith("0"):
+        return field
+    n = int(n_str)
     if 1900 <= n <= 2099:
         return field
     return name
@@ -145,6 +153,9 @@ def _row_looks_like_data(ws, row: int) -> bool:
         if _looks_like_customer_id_text(val):
             customer_like_count += 1
 
+    # 稀疏数据行：仅一个非空单元格且为纯数字（如模板示例数据 ['1001', None, None]）
+    if non_empty_count == 1 and numeric_count == 1:
+        return True
     if customer_like_count >= 1 and non_empty_count >= 2:
         return True
     return numeric_count >= max(2, total * 0.3)
@@ -267,7 +278,7 @@ def extract_column_signature(col: Dict) -> Dict:
             seen.add(k)
             keywords.append(k)
 
-    # 日期相关：通过 fill_type 判断，从 template_field 中提取日期部分
+    # 日期相关：通过 fill_type 判断，从 template_field 或 header_path 中提取日期部分
     date_value = None
     date_semantics = {"mode": "unknown", "year": "", "date_value": ""}
     metric_hint_texts: List[str] = []
@@ -282,7 +293,17 @@ def extract_column_signature(col: Dict) -> Dict:
             date_value = field_name
             date_semantics = parse_date_semantics(field_name, extract_year_from_path(header_path))
         else:
-            date_semantics = parse_date_semantics(field_name, extract_year_from_path(header_path))
+            # field_name 本身不含日期时，从 header_path 中找动态日期
+            date_part = ""
+            for seg in header_path:
+                if is_dynamic_date(seg) or is_date_with_today_suffix(seg) or is_date_text(seg):
+                    date_part = seg
+                    break
+            if date_part:
+                date_value = date_part
+                date_semantics = parse_date_semantics(date_part, extract_year_from_path(header_path))
+            else:
+                date_semantics = parse_date_semantics(field_name, extract_year_from_path(header_path))
     if hint and not is_placeholder_text(hint):
         metric_hint_texts.append(hint)
     for seg in header_path:
@@ -333,12 +354,17 @@ def build_date_metric_index(merged_columns: List[Dict]) -> List[Dict]:
 
 # ---------- 自动映射 ----------
 
+@lru_cache(maxsize=2048)
+def _cached_keywords(text: str) -> frozenset:
+    return frozenset(extract_keywords(text))
+
+
 def _text_overlap_score(a: str, b: str) -> float:
     """简单的文本重叠评分：a 中的关键词有多少出现在 b 中。"""
     if not a or not b:
         return 0.0
-    kw_a = set(extract_keywords(a))
-    kw_b = set(extract_keywords(b))
+    kw_a = _cached_keywords(a)
+    kw_b = _cached_keywords(b)
     if not kw_a:
         return 0.0
     overlap = kw_a & kw_b
@@ -687,10 +713,20 @@ def auto_map(
             tc["_matched"] = True
 
     # 未匹配的 template 列
+    unmatched_columns: List[str] = []
     for tc in signed_cols:
         if tc.get("_matched"):
             continue
         mappings.append(_mk(tc, None, "none", "unmatched"))
+        unmatched_columns.append(
+            f"{tc.get('excel_col', '?')}:{tc.get('template_field', '?')}"
+        )
+    if unmatched_columns:
+        logger.warning(
+            "模板共有 %d 个列未能自动匹配到任何数据字段，导出时这些列将为空: %s",
+            len(unmatched_columns),
+            unmatched_columns,
+        )
 
     # 后处理：为已匹配的字段查找同族字段（值不同导致保留的多字段）
     merged_by_field = {c["field"]: c for c in merged_columns}
@@ -743,10 +779,14 @@ def parse_template_hierarchy(template_path: Path) -> Dict[str, object]:
                 raw_header_path.append(v)
 
         date_semantics = parse_date_semantics(field_name)
+        path_has_dynamic_date = any(
+            is_dynamic_date(seg) or is_date_with_today_suffix(seg) for seg in raw_header_path
+        )
         if (
             is_date_text(field_name)
             or is_date_with_today_suffix(field_name)
             or is_dynamic_date(field_name)
+            or path_has_dynamic_date
             or (is_placeholder_text(field_name) and extract_year_from_path(raw_header_path))
             or (has_relative_date_hint(field_name) and extract_year_from_path(raw_header_path))
         ):

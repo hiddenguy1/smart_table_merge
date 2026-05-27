@@ -5,6 +5,7 @@
   - 按模板导出：用 template 的 header_path 构建，通过 mapping 填充数据
 """
 
+import logging
 import re
 import tempfile
 from pathlib import Path
@@ -15,6 +16,8 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from step1_merge_to_json import PRIMARY_KEY_CN, PRIMARY_KEY_INTERNAL, as_json_value
+
+logger = logging.getLogger(__name__)
 
 # ---------- 样式常量 ----------
 
@@ -99,8 +102,8 @@ def export_without_template(
     ws = wb.active
     ws.title = "合并数据"
 
-    if not columns:
-        raise ValueError("没有可导出的列")
+    # 空表场景：允许 columns 为空，只导出主键表头（0 行数据）
+    columns = columns or []
 
     # 1. 在列首插入主键列
     pk_cn = primary_key_cn or PRIMARY_KEY_CN
@@ -133,6 +136,14 @@ def export_without_template(
     _apply_header_style(ws, header_rows, total_cols)
 
     # 5. 写入数据行
+    if rows and columns:
+        all_row_keys = set()
+        for row in rows:
+            all_row_keys.update(row.keys())
+        missing_fields = [col["field"] for col in columns if col["field"] not in all_row_keys]
+        if missing_fields:
+            logger.warning("以下列在数据中无对应字段，将输出为空列: %s", missing_fields)
+
     data_start = header_rows + 1
     for ri, row in enumerate(rows):
         out_row = data_start + ri
@@ -241,11 +252,20 @@ def export_with_template(
         matched_fields = col_to_fields.get(col_idx, [])
         matched_field = matched_fields[0] if matched_fields else ""
 
-        # 动态日期替换：2026-xx-xx(当天) → matched_field 中的真实日期
-        if re.search(r"\d{4}-xx-xx", tc.get("template_field", "")) and matched_field:
+        # 动态日期替换：header_path 中的 2026-xx-xx 占位符 → matched_field 中的真实日期
+        if matched_field:
             real_date = matched_field.split("__")[0] if "__" in matched_field else ""
-            if real_date:
+            has_dynamic_date = any(re.search(r"\d{4}-xx-xx", seg) for seg in path)
+            if has_dynamic_date and real_date:
                 path = [real_date if re.search(r"\d{4}-xx-xx", seg) else seg for seg in path]
+            # 同义词/异名映射：将模板字段名替换为数据实际字段名
+            template_name = tc.get("template_field", "")
+            if template_name and template_name != matched_field:
+                matched_name = matched_field.split("__", 1)[1] if "__" in matched_field else matched_field
+                for i in range(len(path) - 1, -1, -1):
+                    if path[i] == template_name:
+                        path[i] = matched_name
+                        break
 
         pad_count = header_rows - len(path)
         for ri in range(header_rows):
